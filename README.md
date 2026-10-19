@@ -1,0 +1,116 @@
+# `megascope` — Language-Agnostic Whole-Program Call Graph, Control-Flow & Change-Impact Engine
+
+`megascope` is the shared Rust core library (`rlib`, `staticlib`, `cdylib`) and standalone CLI backing both:
+- **[`pyRx`](https://github.com/bearbones/pyRx)** (`pyrx` — Python static analysis, whole-program intelligence, and CST refactoring)
+- **[`vycor-cpp`](https://github.com/bearbones/vycor-cpp)** (C++20 static analysis, call graph, control-flow, and refactoring engine)
+
+Once a language frontend lowers a translation unit or module into a [`ModuleShard`](src/model.rs), `megascope` handles all language-independent whole-program linking, binary snapshot persistence (`.mgsc` / `.pyrx`), map-reduce shard merging, semantic diffing, blast-radius change-impact analysis, and the 20 query tools.
+
+---
+
+## Architecture
+
+```text
+   pyRx (Python AST)                  vycor-cpp (Clang C++ AST)
+          │                                      │
+          ▼                                      ▼
+    ModuleShard (Rust)               ModuleShard (JSON / C ABI)
+          │                                      │
+          └──────────────► megascope ◄───────────┘
+                              │
+          ┌───────────────────┼───────────────────┐
+          ▼                   ▼                   ▼
+    ProgramIndex       .mgsc Snapshot       20 Query Tools
+   (MRO / Virtual /    (mmap + xxh3_64     (JSON / NDJSON / TSV
+    FnPtr Linking)     + Map-Reduce)        + Batch + Diff)
+```
+
+### Core Modules
+- [`src/model.rs`](src/model.rs): Unified IR (`EntityNode`, `CallEdge`, `CallSiteContext`, `TryScope`, `WithScope`, `GuardScope`, `ImportEdge`, `ClassSchema`, `EnvAccess`, `ChannelSite`, `ModuleShard`, `IndexScope`, `ExitCode`).
+- [`src/graph.rs`](src/graph.rs): Deterministic whole-program linker (`ProgramIndex::from_shards`) resolving cross-module aliases, MRO/Protocol/virtual method overrides, constructor edges, and deferred `FunctionPointerReturn` joins.
+- [`src/snapshot.rs`](src/snapshot.rs): Sectioned `.mgsc` / `.pyrx` binary format (`MGSC\x00\x01\x00\x00` / `PYRX\x00\x01\x00\x00`) with `xxh3_64` per-section checksums, bounded deserialization, `memmap2` zero-copy reads, atomic temp-file + `sync_all` + rename writes, and map-reduce shard merging (`merge_snapshots`).
+- [`src/diff.rs`](src/diff.rs): Semantic snapshot diffing (`compute_semantic_diff`), unified diff (`git diff`) line-range parsing, and reverse-BFS change-impact analysis (`analyze_change_impact`).
+- [`src/query.rs`](src/query.rs): 20 registered query tools with uniform `status` + `indexScope` envelopes, `didYouMean` fuzzy symbol suggestions, `ambiguous` candidate lists, and `limit`/`offset`/`hasMore` paging.
+- [`src/ffi.rs`](src/ffi.rs) & [`include/megascope.h`](include/megascope.h): Panic-safe C ABI (`megascope_bake_shards_json`, `megascope_merge_snapshots`, `megascope_diff_snapshots_json`, `megascope_run_verb_json`, `megascope_run_batch_ndjson`, `megascope_string_free`) for non-Rust frontends such as `vycor-cpp`.
+
+---
+
+## Building from Source
+
+```bash
+cargo build --release
+cargo test
+```
+
+Building produces:
+- `target/release/megascope` — standalone CLI binary
+- `target/release/libmegascope.rlib` — Rust library crate linked by `pyRx`
+- `target/release/libmegascope.a` / `target/release/libmegascope.so` (`.dylib` on macOS) — static and shared C ABI libraries linked by `vycor-cpp` via [`include/megascope.h`](include/megascope.h)
+
+---
+
+## CLI Usage
+
+### Lifecycle Commands
+
+```bash
+# Ingest JSON ModuleShards emitted by language frontends into a binary snapshot
+megascope ingest --shards shards.json --output .megascope/megascope.mgsc
+
+# Merge multiple binary snapshot shards (including polyglot C++ + Python shards)
+megascope merge --output .megascope/combined.mgsc --inputs cpp.mgsc python.pyrx
+
+# Inspect snapshot header counts, bake ID, language tag, and parse outcomes
+megascope info --index .megascope/megascope.mgsc --pretty
+
+# Compute semantic diff and transitive blast-radius impact between two snapshots
+megascope diff --before base.mgsc --after head.mgsc --impact --pretty
+
+# Execute newline-delimited JSON (NDJSON) queries from stdin against one memory-mapped snapshot
+megascope batch --index .megascope/megascope.mgsc < queries.ndjson
+```
+
+### Query Tools (20 Verbs)
+
+| Category | Tool Verb | Description |
+| :--- | :--- | :--- |
+| **Call Graph** | `get-callers` | Direct callers of a function, method, or class (`--symbol` / `--usr`) |
+| | `get-callees` | Direct callees of a function, method, or module |
+| | `get-call-paths` | Bounded-BFS interprocedural call paths (`--from`, `--to`, `--max-depth`, `--max-paths`) |
+| | `get-call-hierarchy` | Class MRO/override hierarchy or caller/callee tree (`--direction`) |
+| **Imports & Includes** | `get-import-graph` | Cross-module import or `#include` dependency edges |
+| | `get-import-chains` | Shortest transitive import/include chains (`--from`, `--to`) |
+| **Exceptions & Control Flow** | `query-throw-propagation` | Interprocedural exception/raise propagation and uncaught escape paths |
+| | `query-nearest-catches` | Nearest enclosing `try`/`catch`/`except` handlers on reverse call paths |
+| | `query-call-site-context` | Enclosing `try`, `with`/RAII, and conditional guard scopes at a call site |
+| | `query-all-path-contexts` | Aggregated `try`, lock/RAII, and guard contexts along paths between functions |
+| **Concurrency & Resources** | `query-async-hazards` | Paths from `async` functions to synchronous blocking operations |
+| | `query-context-managers` | `with` / `async with` / C++ RAII lock and resource scopes (`--limit`, `--offset`) |
+| | `query-locks-held` | Interprocedural lock acquisition order and potential deadlocks |
+| | `query-same-lock` | Check whether two functions execute under a common lock guard |
+| | `query-guards` | Conditional guards (`#ifdef`, `TYPE_CHECKING`, feature flags) enclosing calls (`--limit`, `--offset`) |
+| | `list-channels` | Pub/sub channels, queues, and event buses |
+| | `query-channels-for-function` | Channel publish/subscribe sites reachable from a function |
+| **Reachability & Impact** | `analyze-dead-code` | Whole-program entry-point reachability and dead-subgraph detection |
+| | `analyze-change-impact` | Transitive blast radius of changed symbols, files, or a `--patch-file` |
+| **Discovery** | `lookup-function` | Exact or prefix/substring symbol lookup (`--query`, `--limit`, `--offset`) |
+
+---
+
+## Response Envelope & Exit Codes
+
+Every `megascope` JSON/NDJSON response includes a top-level `status` (`"ok"`, `"not_found"`, `"ambiguous"`, `"unavailable"`, `"usage_error"`) and `indexScope` provenance block (`bake`, `language`, `freshness`, `requested`, `indexed`, `partial`, `failed`, `complete`):
+
+| Exit Code | Meaning |
+| :---: | :--- |
+| `0` | Non-empty query result or successful lifecycle command |
+| `1` | Empty query result or `not_found` (includes fuzzy `didYouMean` suggestions) |
+| `2` | CLI or query `usage_error` |
+| `3` | Index error, checksum mismatch, or `unavailable` |
+| `4` | `ambiguous` symbol identity (includes disambiguated `candidates` list with USRs) |
+
+---
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
