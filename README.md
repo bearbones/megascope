@@ -35,7 +35,16 @@ Once a language frontend lowers a translation unit or module into a [`ModuleShar
 
 ---
 
-## Building from Source
+## Install & Building from Source
+
+### Homebrew (macOS arm64 & Linux x86_64)
+
+```bash
+brew tap bearbones/megascope
+brew install megascope
+```
+
+### From Source
 
 ```bash
 cargo build --release
