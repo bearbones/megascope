@@ -120,6 +120,23 @@ pub fn resolve_index_path(explicit: Option<&Path>, project_root: Option<&Path>) 
     PathBuf::from(".megascope").join("megascope.mgsc")
 }
 
+fn append_section(
+    out: &mut Vec<u8>,
+    kind: SectionKind,
+    payload: &impl Serialize,
+) -> Result<SectionEntry, String> {
+    let start = out.len();
+    serde_json::to_writer(&mut *out, payload)
+        .map_err(|e| format!("{kind:?} serialize error: {e}"))?;
+    let bytes = &out[start..];
+    Ok(SectionEntry {
+        kind,
+        offset: start as u64,
+        length: bytes.len() as u64,
+        checksum: xxh3_64(bytes),
+    })
+}
+
 /// Serializes `ProgramIndex` into deterministic `.pyrx` / `.mgsc` bytes.
 pub fn serialize_snapshot(index: &ProgramIndex) -> Result<Vec<u8>, String> {
     let mut string_table = StringTable::new();
@@ -141,10 +158,13 @@ pub fn serialize_snapshot(index: &ProgramIndex) -> Result<Vec<u8>, String> {
         string_table.intern(&imp.file);
     }
 
-    let meta_bytes =
-        serde_json::to_vec(&index.meta).map_err(|e| format!("Meta serialize error: {e}"))?;
-    let strings_bytes = serde_json::to_vec(&string_table.strings)
-        .map_err(|e| format!("Strings serialize error: {e}"))?;
+    const SECTION_COUNT: usize = 5;
+    let header_len = 8 + 4 + 4 + 24 + (SECTION_COUNT * 28) + 8;
+    // Write payloads in their final positions, then fill in the checksummed directory.
+    let mut out = vec![0; header_len];
+    let meta = append_section(&mut out, SectionKind::Meta, &index.meta)?;
+    let strings = append_section(&mut out, SectionKind::Strings, &string_table.strings)?;
+    drop(string_table);
     let graph_payload = GraphSectionPayload {
         entities: index.entities.clone(),
         calls: index.calls.clone(),
@@ -159,42 +179,20 @@ pub fn serialize_snapshot(index: &ProgramIndex) -> Result<Vec<u8>, String> {
         channels: index.channels.clone(),
         function_returns: index.function_returns.clone(),
     };
-    let graph_bytes =
-        serde_json::to_vec(&graph_payload).map_err(|e| format!("Graph serialize error: {e}"))?;
-    let cf_bytes = serde_json::to_vec(&index.contexts)
-        .map_err(|e| format!("ControlFlow serialize error: {e}"))?;
-    let shards_bytes =
-        serde_json::to_vec(&index.shards).map_err(|e| format!("Shards serialize error: {e}"))?;
-
-    let sections_raw = [
-        (SectionKind::Meta, meta_bytes),
-        (SectionKind::Strings, strings_bytes),
-        (SectionKind::Graph, graph_bytes),
-        (SectionKind::ControlFlow, cf_bytes),
-        (SectionKind::Shards, shards_bytes),
+    let graph = append_section(&mut out, SectionKind::Graph, &graph_payload)?;
+    drop(graph_payload);
+    let entries: [_; SECTION_COUNT] = [
+        meta,
+        strings,
+        graph,
+        append_section(&mut out, SectionKind::ControlFlow, &index.contexts)?,
+        append_section(&mut out, SectionKind::Shards, &index.shards)?,
     ];
-
-    let section_count = sections_raw.len() as u32;
-    let header_len = 8 + 4 + 4 + 24 + (section_count as usize * 28) + 8;
-
-    let mut cur_offset = header_len as u64;
-    let mut entries = Vec::with_capacity(sections_raw.len());
-    for (kind, payload) in &sections_raw {
-        let len = payload.len() as u64;
-        let checksum = xxh3_64(payload);
-        entries.push(SectionEntry {
-            kind: *kind,
-            offset: cur_offset,
-            length: len,
-            checksum,
-        });
-        cur_offset += len;
-    }
 
     let mut header_buf = Vec::with_capacity(header_len);
     header_buf.extend_from_slice(PYRX_MAGIC);
     header_buf.extend_from_slice(&PYRX_FORMAT_VERSION.to_le_bytes());
-    header_buf.extend_from_slice(&section_count.to_le_bytes());
+    header_buf.extend_from_slice(&(SECTION_COUNT as u32).to_le_bytes());
     header_buf.extend_from_slice(&(index.meta.modules.len() as u32).to_le_bytes());
     header_buf.extend_from_slice(&(index.entities.len() as u32).to_le_bytes());
     header_buf.extend_from_slice(&(index.calls.len() as u32).to_le_bytes());
@@ -212,11 +210,7 @@ pub fn serialize_snapshot(index: &ProgramIndex) -> Result<Vec<u8>, String> {
     let hdr_checksum = xxh3_64(&header_buf);
     header_buf.extend_from_slice(&hdr_checksum.to_le_bytes());
 
-    let mut out = Vec::with_capacity(cur_offset as usize);
-    out.extend_from_slice(&header_buf);
-    for (_, payload) in sections_raw {
-        out.extend_from_slice(&payload);
-    }
+    out[..header_len].copy_from_slice(&header_buf);
     Ok(out)
 }
 
