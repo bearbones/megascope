@@ -1,10 +1,12 @@
 use megascope::diff::compute_semantic_diff;
 use megascope::graph::ProgramIndex;
 use megascope::model::{ExitCode, IndexFreshness, IndexScope, ResultStatus};
-use megascope::query::{REGISTERED_TOOLS, execute_tool, find_tool_descriptor, format_tool_output};
+use megascope::query::{
+    REGISTERED_TOOLS, execute_tool, find_tool_descriptor, format_tool_output, tool_sections,
+};
 use megascope::snapshot::{
-    load_shards_json_file, load_snapshot, load_snapshot_info, merge_snapshots, resolve_index_path,
-    save_snapshot,
+    SectionSelection, load_shards_json_file, load_snapshot_info, load_snapshot_sections,
+    merge_snapshots, resolve_index_path, save_snapshot,
 };
 use serde_json::{Map, Value, json};
 use std::fs;
@@ -360,7 +362,7 @@ fn run_dump(args: &[String]) -> ExitCode {
     }
 
     let resolved = resolve_index_path(index_path.as_deref(), None);
-    match load_snapshot(&resolved) {
+    match load_snapshot_sections(&resolved, SectionSelection::for_dump(&section)) {
         Ok(index) => {
             let scope = IndexScope::from_meta(&index.meta, IndexFreshness::Unchecked);
             let payload = match section.as_str() {
@@ -445,14 +447,14 @@ fn run_diff(args: &[String]) -> ExitCode {
         eprintln!("Error: megascope diff requires --before <A.pyrx> and --after <B.pyrx>");
         return ExitCode::UsageError;
     };
-    let before = match load_snapshot(&bp) {
+    let before = match load_snapshot_sections(&bp, SectionSelection::GRAPH) {
         Ok(idx) => idx,
         Err(e) => {
             eprintln!("Error loading --before snapshot: {e}");
             return ExitCode::IndexError;
         }
     };
-    let after = match load_snapshot(&ap) {
+    let after = match load_snapshot_sections(&ap, SectionSelection::GRAPH) {
         Ok(idx) => idx,
         Err(e) => {
             eprintln!("Error loading --after snapshot: {e}");
@@ -488,7 +490,7 @@ fn run_batch(args: &[String]) -> ExitCode {
     }
 
     let resolved = resolve_index_path(index_path.as_deref(), None);
-    let index = match load_snapshot(&resolved) {
+    let index = match load_snapshot_sections(&resolved, SectionSelection::QUERY) {
         Ok(idx) => idx,
         Err(e) => {
             let err_line = json!({
@@ -644,7 +646,7 @@ fn run_query_tool(verb: &str, args: &[String]) -> ExitCode {
     }
 
     let resolved = resolve_index_path(index_path.as_deref(), None);
-    let index = match load_snapshot(&resolved) {
+    let index = match load_snapshot_sections(&resolved, tool_sections(verb)) {
         Ok(idx) => idx,
         Err(e) => {
             let payload = json!({
