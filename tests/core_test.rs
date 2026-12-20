@@ -373,6 +373,289 @@ fn test_corrupted_truncated_and_oversized_snapshots() {
     let _ = std::fs::remove_file(&empty_path);
 }
 
+/// A call edge from `caller` to `callee` at `line` of `file`, with context slot `context_id`.
+fn link_call(caller: &str, callee: &str, file: &str, line: u32, context_id: u32) -> CallEdge {
+    CallEdge {
+        caller: caller.to_string(),
+        callee: callee.to_string(),
+        callee_raw: callee.to_string(),
+        module: "app".to_string(),
+        file: file.to_string(),
+        line,
+        column: 1,
+        byte_start: 0,
+        byte_end: 0,
+        kind: CallEdgeKind::Direct,
+        confidence: EdgeConfidence::Proven,
+        execution_context: ExecutionContext::Sync,
+        is_awaited: false,
+        arg_constants: Vec::new(),
+        passed_dict_keys: Vec::new(),
+        context_id,
+    }
+}
+
+#[test]
+fn test_linking_resolution_rules() {
+    let method = |cls: &str, name: &str, module: &str, file: &str| {
+        let mut m = make_entity(
+            &format!("{cls}.{name}"),
+            name,
+            module,
+            file,
+            EntityKind::Method,
+        );
+        m.enclosing_class = Some(cls.to_string());
+        m
+    };
+
+    // `lib`: a protocol, a base class with `__init__`/`run`/`stop`, and a vendored helper.
+    let mut lib = make_empty_shard("lib", "vendor/lib.py");
+    let mut proto = make_entity(
+        "lib.Runner",
+        "Runner",
+        "lib",
+        "vendor/lib.py",
+        EntityKind::Class,
+    );
+    proto.is_protocol = true;
+    let base = make_entity(
+        "lib.Base",
+        "Base",
+        "lib",
+        "vendor/lib.py",
+        EntityKind::Class,
+    );
+    lib.entities = vec![
+        proto,
+        method("lib.Runner", "run", "lib", "vendor/lib.py"),
+        base,
+        method("lib.Base", "__init__", "lib", "vendor/lib.py"),
+        method("lib.Base", "run", "lib", "vendor/lib.py"),
+        method("lib.Base", "stop", "lib", "vendor/lib.py"),
+        make_entity(
+            "lib.helper",
+            "helper",
+            "lib",
+            "vendor/lib.py",
+            EntityKind::Function,
+        ),
+    ];
+    lib.raw_calls = vec![link_call(
+        "lib.Base.run",
+        "lib.helper",
+        "vendor/lib.py",
+        5,
+        0,
+    )];
+
+    // `app`: a subclass reached through an import alias, calling by alias, USR, `super()`,
+    // inherited method name and constructor.
+    let mut app = make_empty_shard("app", "src/app.py");
+    let mut child = make_entity("app.Child", "Child", "app", "src/app.py", EntityKind::Class);
+    child.bases = vec!["app.L.Base".to_string()];
+    let mut child_run = method("app.Child", "run", "app", "src/app.py");
+    child_run.bases = vec!["test::lib.Base.run".to_string()];
+    let mut main_fn = make_entity(
+        "app.main",
+        "main",
+        "app",
+        "src/app.py",
+        EntityKind::Function,
+    );
+    main_fn.dict_accesses.push(DictAccessSite {
+        source_callee: Some("app.L.helper".to_string()),
+        param_name: None,
+        key: "k".to_string(),
+        is_required_subscript: true,
+        line: 3,
+        column: 1,
+    });
+    app.entities = vec![child, child_run, main_fn];
+    app.import_bindings
+        .insert("L".to_string(), ("lib".to_string(), None));
+    app.import_bindings.insert(
+        "helper".to_string(),
+        ("lib".to_string(), Some("helper".to_string())),
+    );
+    app.imports.push(ImportEdge {
+        importer_module: "app".to_string(),
+        enclosing_entity: "app.<module>".to_string(),
+        target_module: String::new(),
+        imported_symbol: Some("lib".to_string()),
+        alias: Some("L".to_string()),
+        file: "src/app.py".to_string(),
+        line: 1,
+        column: 1,
+        byte_start: 0,
+        byte_end: 10,
+        is_type_checking: false,
+        is_lazy: false,
+        is_relative: false,
+        level: 0,
+    });
+    app.raw_calls = vec![
+        link_call("app.main", "app.L.helper", "src/app.py", 10, 0),
+        link_call("app.main", "test::lib.helper", "src/app.py", 11, 1),
+        link_call("app.Child.run", "super(app.Child).run", "src/app.py", 12, 2),
+        link_call("app.main", "app.Child.stop", "src/app.py", 13, 3),
+        link_call("app.main", "app.L.Base", "src/app.py", 14, 4),
+        // Same call site twice: linked once.
+        link_call("app.main", "app.helper", "src/app.py", 10, 0),
+        link_call("test::app.main", "external.thing", "src/app.py", 15, 9),
+    ];
+    app.raw_contexts.push(CallSiteContext {
+        context_id: 0,
+        caller: "app.main".to_string(),
+        callee: "app.L.helper".to_string(),
+        file: "src/app.py".to_string(),
+        line: 10,
+        column: 1,
+        execution_context: ExecutionContext::Sync,
+        is_awaited: false,
+        try_scopes: Vec::new(),
+        with_scopes: Vec::new(),
+        guards: vec![GuardScope {
+            kind: GuardKind::Condition,
+            expr: "ready".to_string(),
+            in_true_branch: true,
+            line: 9,
+        }],
+    });
+    app.lock_acquisitions.insert(
+        "test::app.main".to_string(),
+        vec![("lock".to_string(), 10, false)],
+    );
+
+    // A second shard carrying the same `lib.helper` entity (diamond dependency).
+    let mut dup = make_empty_shard("lib_dup", "vendor/lib_dup.py");
+    let mut dup_helper = make_entity(
+        "lib.helper",
+        "helper",
+        "lib",
+        "vendor/lib.py",
+        EntityKind::Function,
+    );
+    dup_helper.statement_count = 99;
+    dup.entities = vec![dup_helper];
+
+    let link = |shards: Vec<ModuleShard>, collapse: Vec<String>| {
+        ProgramIndex::from_shards(
+            shards,
+            "/repo".to_string(),
+            vec!["app:main".to_string(), "test::lib.helper".to_string()],
+            collapse,
+        )
+    };
+    let idx = link(vec![app.clone(), lib.clone(), dup.clone()], Vec::new());
+    assert_eq!(
+        serialize_snapshot(&idx).unwrap(),
+        serialize_snapshot(&link(
+            vec![dup.clone(), lib.clone(), app.clone()],
+            Vec::new()
+        ))
+        .unwrap()
+    );
+
+    // Entities are ordered by qualified name; the first of two identical entities is kept.
+    let qnames: Vec<&str> = idx
+        .entities
+        .iter()
+        .map(|e| e.qualified_name.as_str())
+        .collect();
+    assert_eq!(
+        qnames,
+        [
+            "app.Child",
+            "app.Child.run",
+            "app.main",
+            "lib.Base",
+            "lib.Base.__init__",
+            "lib.Base.run",
+            "lib.Base.stop",
+            "lib.Runner",
+            "lib.Runner.run",
+            "lib.helper",
+        ]
+    );
+    let entity = |qname: &str| &idx.entities[idx.entity_by_qname[qname]];
+    assert_ne!(entity("lib.helper").statement_count, 99);
+    // Configured entry points match by `module:name` and by USR.
+    assert_eq!(
+        entity("app.main").entry_point_kind.as_deref(),
+        Some("configured")
+    );
+    assert!(entity("lib.helper").is_entry_point);
+    assert!(!entity("lib.Base.run").is_entry_point);
+    // Bases, MRO and dict-access sources are resolved through import aliases.
+    assert_eq!(entity("app.Child").bases, ["lib.Base"]);
+    assert_eq!(entity("app.Child").mro, ["app.Child", "lib.Base"]);
+    assert_eq!(
+        entity("app.main").dict_accesses[0].source_callee.as_deref(),
+        Some("lib.helper")
+    );
+    assert_eq!(idx.subclasses["lib.Base"], ["app.Child"]);
+    // `Runner` is a protocol with `run`: every other class defining `run` is a structural subtype.
+    assert_eq!(idx.subclasses["lib.Runner"], ["app.Child", "lib.Base"]);
+    assert_eq!(idx.method_overrides["lib.Base.run"], ["app.Child.run"]);
+    assert_eq!(
+        idx.method_overrides["lib.Runner.run"],
+        ["app.Child.run", "lib.Base.run"]
+    );
+    assert_eq!(
+        idx.lock_acquisitions["app.main"],
+        [("lock".to_string(), 10, false)]
+    );
+    // `from lib` with symbol `lib` normalizes to a module import.
+    assert_eq!(idx.imports[0].target_module, "lib");
+    assert_eq!(idx.imports[0].imported_symbol, None);
+
+    // Call edges: sorted by call site, deduplicated, with context ids renumbered to match.
+    let edges: Vec<(&str, &str, u32, CallEdgeKind)> = idx
+        .calls
+        .iter()
+        .map(|c| (c.caller.as_str(), c.callee.as_str(), c.line, c.kind))
+        .collect();
+    assert_eq!(
+        edges,
+        [
+            ("app.main", "lib.helper", 10, CallEdgeKind::Direct),
+            ("app.main", "lib.helper", 11, CallEdgeKind::Direct),
+            ("app.Child.run", "lib.Base.run", 12, CallEdgeKind::Direct),
+            ("app.main", "lib.Base.stop", 13, CallEdgeKind::Direct),
+            ("app.main", "lib.Base", 14, CallEdgeKind::Direct),
+            (
+                "lib.Base",
+                "lib.Base.__init__",
+                14,
+                CallEdgeKind::Constructor
+            ),
+            ("app.main", "external.thing", 15, CallEdgeKind::Direct),
+            ("lib.Base.run", "lib.helper", 5, CallEdgeKind::Direct),
+        ]
+    );
+    for (i, (edge, ctx)) in idx.calls.iter().zip(&idx.contexts).enumerate() {
+        assert_eq!(edge.context_id as usize, i);
+        assert_eq!(ctx.context_id as usize, i);
+        assert_eq!((&ctx.caller, &ctx.callee), (&edge.caller, &edge.callee));
+    }
+    assert_eq!(idx.contexts.len(), idx.calls.len());
+    // The raw context of slot 0 follows its edge; edges without one get a bare context.
+    assert_eq!(idx.contexts[0].guards.len(), 1);
+    assert!(idx.contexts[1].guards.is_empty());
+    assert_eq!(idx.contexts[4].line, 14);
+
+    // Collapsing `vendor` drops edges that both start and end inside it, and nothing else.
+    let collapsed = link(vec![app, lib, dup], vec!["vendor".to_string()]);
+    assert_eq!(collapsed.calls.len(), idx.calls.len() - 1);
+    assert!(
+        collapsed
+            .calls
+            .iter()
+            .all(|c| !(c.caller == "lib.Base.run" && c.callee == "lib.helper"))
+    );
+}
+
 #[test]
 fn test_ffi_invalid_args_and_panic_safety() {
     let mut err_ptr: *mut c_char = std::ptr::null_mut();
