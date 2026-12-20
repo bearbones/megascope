@@ -571,6 +571,13 @@ pub fn load_snapshot_sections(
     deserialize_snapshot_sections(&mmap, sections)
 }
 
+/// Decodes a JSON section payload. The payload is validated as UTF-8 in one pass so the parser
+/// does not re-validate every string it reads.
+fn decode_json_section<'a, T: Deserialize<'a>>(slice: &'a [u8]) -> Result<T, String> {
+    let text = std::str::from_utf8(slice).map_err(|e| e.to_string())?;
+    serde_json::from_str(text).map_err(|e| e.to_string())
+}
+
 pub fn deserialize_snapshot(buf: &[u8]) -> Result<ProgramIndex, String> {
     deserialize_snapshot_sections(buf, SectionSelection::ALL)
 }
@@ -605,7 +612,7 @@ pub fn deserialize_snapshot_sections(
             }
             SectionKind::Graph => {
                 graph_opt = Some(if sections.graph {
-                    serde_json::from_slice(slice)
+                    decode_json_section(slice)
                         .map_err(|e| format!("Failed to decode graph section: {e}"))?
                 } else {
                     GraphSectionPayload::default()
@@ -613,7 +620,7 @@ pub fn deserialize_snapshot_sections(
             }
             SectionKind::ControlFlow => {
                 cf_opt = Some(if sections.control_flow {
-                    serde_json::from_slice(slice)
+                    decode_json_section(slice)
                         .map_err(|e| format!("Failed to decode control_flow section: {e}"))?
                 } else {
                     Vec::new()
@@ -622,7 +629,7 @@ pub fn deserialize_snapshot_sections(
             SectionKind::Shards => {
                 if sections.shards {
                     shards_opt = Some(
-                        serde_json::from_slice(slice)
+                        decode_json_section(slice)
                             .map_err(|e| format!("Failed to decode shards section: {e}"))?,
                     );
                 }
