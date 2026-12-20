@@ -55,11 +55,15 @@ pub struct ProgramIndex {
     #[serde(skip)]
     pub importers_by_target: BTreeMap<String, Vec<usize>>,
     /// `override_method_qname -> Vec<base_method_qname>`: the inverse of `method_overrides`,
-    /// with each override's bases in `method_overrides` key order.
+    /// with each override's bases in `method_overrides` key order. Derived by
+    /// `rebuild_lookup_tables`, which must be called again after `method_overrides` is edited:
+    /// `effective_callers` reads this table, not the forward map.
     #[serde(skip)]
     pub bases_by_override: BTreeMap<String, Vec<String>>,
     /// `returned_fn_qname -> Vec<factory_qname>`: the inverse of `function_returns`, with each
-    /// function's factories in `function_returns` key order.
+    /// function's factories in `function_returns` key order. Derived by
+    /// `rebuild_lookup_tables` like `bases_by_override`, and stale until it runs again after
+    /// `function_returns` is edited.
     #[serde(skip)]
     pub factories_by_returned: BTreeMap<String, Vec<String>>,
 }
@@ -877,7 +881,11 @@ fn indices_by_key<'a>(keys: impl Iterator<Item = &'a String>) -> BTreeMap<String
 
 /// Maps each key to the position of the last item that carries it.
 fn last_index_by_key<'a>(keys: impl Iterator<Item = &'a String>) -> BTreeMap<String, usize> {
-    keys.enumerate().map(|(i, key)| (key.clone(), i)).collect()
+    let mut pairs: Vec<(&String, usize)> = keys.enumerate().map(|(i, key)| (key, i)).collect();
+    // Equal keys sort by descending position, so the one `dedup_by` keeps is the last item's.
+    pairs.sort_unstable_by(|a, b| a.0.cmp(b.0).then(b.1.cmp(&a.1)));
+    pairs.dedup_by(|next, kept| next.0 == kept.0);
+    pairs.into_iter().map(|(key, i)| (key.clone(), i)).collect()
 }
 
 /// Returns `member -> Vec<key>` for every `key -> Vec<member>` entry of `forward`. Each member
