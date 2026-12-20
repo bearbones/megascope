@@ -666,6 +666,8 @@ pub fn deserialize_snapshot_sections(
         callers_by_callee: std::collections::BTreeMap::new(),
         imports_by_importer: std::collections::BTreeMap::new(),
         importers_by_target: std::collections::BTreeMap::new(),
+        bases_by_override: std::collections::BTreeMap::new(),
+        factories_by_returned: std::collections::BTreeMap::new(),
     };
     idx.rebuild_lookup_tables();
     Ok(idx)

@@ -290,6 +290,438 @@ fn test_c_abi_bake_merge_and_query() {
     let _ = merge_snapshots(&[snap1, snap2], None, &[]).unwrap();
 }
 
+/// A call edge at `line` in `hier.py` with every other field defaulted.
+fn hier_call(caller: &str, callee: &str, line: u32, kind: CallEdgeKind) -> CallEdge {
+    CallEdge {
+        caller: caller.to_string(),
+        callee: callee.to_string(),
+        callee_raw: callee.to_string(),
+        module: "hier".to_string(),
+        file: "hier.py".to_string(),
+        line,
+        column: 4,
+        byte_start: 0,
+        byte_end: 0,
+        kind,
+        confidence: EdgeConfidence::Proven,
+        execution_context: ExecutionContext::Sync,
+        is_awaited: false,
+        arg_constants: Vec::new(),
+        passed_dict_keys: Vec::new(),
+        context_id: u32::MAX,
+    }
+}
+
+/// `main -> Base.run`, `helper -> Mid.run`, `orphan -> helper`, with `Leaf(Mid(Base))` each
+/// overriding `run`, and `main` invoking the result of a factory that returns two handlers.
+fn make_hierarchy_index() -> ProgramIndex {
+    let mut shard = make_empty_shard("hier", "hier.py");
+    let function = |qname: &str| {
+        let name = qname.rsplit('.').next().unwrap();
+        make_entity(qname, name, "hier", "hier.py", EntityKind::Function)
+    };
+    let mut classes = Vec::new();
+    for (cls, base) in [("Base", None), ("Mid", Some("Base")), ("Leaf", Some("Mid"))] {
+        let cls_qname = format!("hier.{cls}");
+        let mut class_ent = make_entity(&cls_qname, cls, "hier", "hier.py", EntityKind::Class);
+        class_ent.bases = base.iter().map(|b| format!("hier.{b}")).collect();
+        let mut run = make_entity(
+            &format!("{cls_qname}.run"),
+            "run",
+            "hier",
+            "hier.py",
+            EntityKind::Method,
+        );
+        run.enclosing_class = Some(cls_qname);
+        classes.push(class_ent);
+        classes.push(run);
+    }
+    let mut main_fn = function("hier.main");
+    main_fn.is_entry_point = true;
+    shard.entities = classes;
+    shard.entities.extend([
+        main_fn,
+        function("hier.helper"),
+        function("hier.orphan"),
+        function("hier.make_handler"),
+        function("hier.handler_a"),
+        function("hier.handler_b"),
+    ]);
+    shard.function_returns.insert(
+        "hier.make_handler".to_string(),
+        vec!["hier.handler_a".to_string(), "hier.handler_b".to_string()],
+    );
+    shard.raw_calls = vec![
+        hier_call("hier.main", "hier.Base.run", 10, CallEdgeKind::BoundMethod),
+        hier_call(
+            "hier.main",
+            "hier.make_handler",
+            11,
+            CallEdgeKind::FunctionPointerReturn,
+        ),
+        hier_call("hier.helper", "hier.Mid.run", 20, CallEdgeKind::BoundMethod),
+        hier_call("hier.orphan", "hier.helper", 30, CallEdgeKind::Direct),
+        hier_call("hier.handler_a", "time.sleep", 40, CallEdgeKind::Direct),
+    ];
+    ProgramIndex::from_shards(vec![shard], "/repo".to_string(), Vec::new(), Vec::new())
+}
+
+/// `effective_callers` as defined by scanning `method_overrides` and `function_returns`
+/// directly, without the inverse lookup tables.
+fn reference_effective_callers(index: &ProgramIndex, callee: &str) -> Vec<CallEdge> {
+    let mut out = Vec::new();
+    fn callers_of<'a>(
+        index: &'a ProgramIndex,
+        name: &'a str,
+    ) -> impl Iterator<Item = &'a CallEdge> {
+        index.calls.iter().filter(move |e| e.callee == name)
+    }
+    for edge in callers_of(index, callee) {
+        if edge.kind != CallEdgeKind::FunctionPointerReturn {
+            out.push(edge.clone());
+        }
+    }
+    for (base_m, overrides) in &index.method_overrides {
+        if overrides.iter().any(|o| o == callee) {
+            for edge in callers_of(index, base_m) {
+                let mut dyn_edge = edge.clone();
+                dyn_edge.callee = callee.to_string();
+                dyn_edge.kind = CallEdgeKind::DynamicDispatch;
+                dyn_edge.confidence = EdgeConfidence::Plausible;
+                out.push(dyn_edge);
+            }
+        }
+    }
+    for (factory_fn, returned) in &index.function_returns {
+        if returned.iter().any(|t| t == callee) {
+            for edge in callers_of(index, factory_fn) {
+                if edge.kind == CallEdgeKind::FunctionPointerReturn {
+                    let mut fp_edge = edge.clone();
+                    fp_edge.callee = callee.to_string();
+                    fp_edge.kind = CallEdgeKind::FunctionPointer;
+                    fp_edge.confidence = EdgeConfidence::Plausible;
+                    out.push(fp_edge);
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| {
+        (&a.file, a.line, a.column, &a.caller).cmp(&(&b.file, b.line, b.column, &b.caller))
+    });
+    out.dedup_by(|a, b| {
+        (&a.file, a.line, a.column, &a.caller) == (&b.file, b.line, b.column, &b.caller)
+    });
+    out
+}
+
+fn assert_effective_edges_match_reference(index: &ProgramIndex) {
+    let mut names: Vec<&str> = index
+        .entities
+        .iter()
+        .map(|e| e.qualified_name.as_str())
+        .chain(index.calls.iter().map(|c| c.callee.as_str()))
+        .chain(index.calls.iter().map(|c| c.caller.as_str()))
+        .collect();
+    names.push("not.in.the.index");
+    for name in names {
+        let callers = index.effective_callers(name);
+        assert_eq!(
+            callers,
+            reference_effective_callers(index, name),
+            "callers of {name}"
+        );
+        let caller_edges = index.effective_caller_edges(name);
+        assert!(caller_edges.iter().all(|e| e.callee == name));
+        assert_eq!(
+            caller_edges
+                .iter()
+                .map(|e| e.to_call_edge())
+                .collect::<Vec<_>>(),
+            callers
+        );
+        assert_eq!(
+            index
+                .effective_callee_edges(name)
+                .iter()
+                .map(|e| e.to_call_edge())
+                .collect::<Vec<_>>(),
+            index.effective_callees(name)
+        );
+    }
+}
+
+#[test]
+fn test_effective_edges_use_inverse_dispatch_tables() {
+    let idx = make_hierarchy_index();
+    assert_eq!(
+        idx.method_overrides["hier.Base.run"],
+        ["hier.Leaf.run", "hier.Mid.run"]
+    );
+    assert_eq!(idx.method_overrides["hier.Mid.run"], ["hier.Leaf.run"]);
+    assert_eq!(
+        idx.bases_by_override["hier.Leaf.run"],
+        ["hier.Base.run", "hier.Mid.run"]
+    );
+    assert_eq!(idx.bases_by_override["hier.Mid.run"], ["hier.Base.run"]);
+    assert!(!idx.bases_by_override.contains_key("hier.Base.run"));
+    assert_eq!(
+        idx.factories_by_returned["hier.handler_a"],
+        ["hier.make_handler"]
+    );
+
+    // A leaf override is reached from the call sites of both of its bases.
+    let leaf_callers = idx.effective_callers("hier.Leaf.run");
+    assert_eq!(
+        leaf_callers
+            .iter()
+            .map(|e| (e.caller.as_str(), e.line, e.kind, e.confidence))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "hier.main",
+                10,
+                CallEdgeKind::DynamicDispatch,
+                EdgeConfidence::Plausible
+            ),
+            (
+                "hier.helper",
+                20,
+                CallEdgeKind::DynamicDispatch,
+                EdgeConfidence::Plausible
+            ),
+        ]
+    );
+    assert!(leaf_callers.iter().all(|e| e.callee == "hier.Leaf.run"));
+    // A returned handler is reached from the call site of its factory.
+    let handler_callers = idx.effective_callers("hier.handler_b");
+    assert_eq!(handler_callers.len(), 1);
+    assert_eq!(handler_callers[0].caller, "hier.main");
+    assert_eq!(handler_callers[0].kind, CallEdgeKind::FunctionPointer);
+    // The factory itself has no effective callers: its only call site invokes the result.
+    assert!(idx.effective_callers("hier.make_handler").is_empty());
+    assert_effective_edges_match_reference(&idx);
+
+    // The inverse tables follow `method_overrides` / `function_returns` through a rebuild,
+    // including duplicate members and several keys per member.
+    let mut relinked = idx.clone();
+    relinked.method_overrides.insert(
+        "hier.helper".to_string(),
+        vec![
+            "hier.Leaf.run".to_string(),
+            "hier.Leaf.run".to_string(),
+            "hier.helper".to_string(),
+        ],
+    );
+    relinked.function_returns.insert(
+        "hier.helper".to_string(),
+        vec!["hier.handler_a".to_string()],
+    );
+    relinked.calls.push(hier_call(
+        "hier.main",
+        "hier.helper",
+        30,
+        CallEdgeKind::Direct,
+    ));
+    relinked.calls.push(hier_call(
+        "hier.orphan",
+        "hier.helper",
+        31,
+        CallEdgeKind::FunctionPointerReturn,
+    ));
+    relinked.rebuild_lookup_tables();
+    assert_eq!(
+        relinked.bases_by_override["hier.Leaf.run"],
+        ["hier.Base.run", "hier.Mid.run", "hier.helper"]
+    );
+    assert_eq!(
+        relinked.factories_by_returned["hier.handler_a"],
+        ["hier.helper", "hier.make_handler"]
+    );
+    assert_effective_edges_match_reference(&relinked);
+
+    // Pseudo-random graph with many sort-key ties between direct, dispatched and
+    // function-pointer edges.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |bound: u64| {
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (state >> 33) % bound
+    };
+    let mut dense = idx.clone();
+    let node = |i: u64| format!("g.f{i}");
+    for i in 0..40 {
+        let members: Vec<String> = (0..next(4)).map(|_| node(next(40))).collect();
+        if next(2) == 0 {
+            dense.method_overrides.insert(node(i), members);
+        } else {
+            dense.function_returns.insert(node(i), members);
+        }
+    }
+    for _ in 0..600 {
+        let kind = match next(4) {
+            0 => CallEdgeKind::FunctionPointerReturn,
+            1 => CallEdgeKind::BoundMethod,
+            _ => CallEdgeKind::Direct,
+        };
+        dense.calls.push(hier_call(
+            &node(next(12)),
+            &node(next(40)),
+            next(6) as u32,
+            kind,
+        ));
+    }
+    dense.rebuild_lookup_tables();
+    assert_effective_edges_match_reference(&dense);
+}
+
+#[test]
+fn test_traversal_tools_report_shortest_paths_and_page_windows() {
+    let idx = make_hierarchy_index();
+    let run = |tool: &str, args: Value| {
+        execute_tool(tool, args.as_object().unwrap(), &idx, IndexFreshness::Baked).0
+    };
+
+    // Reverse BFS from the changed symbol: distance and seed-first discovery path.
+    let impact = run("analyze-change-impact", json!({"symbol": "hier.Leaf.run"}));
+    let affected: Vec<(&str, u64, Vec<&str>)> = impact["affectedEntities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            (
+                e["qualifiedName"].as_str().unwrap(),
+                e["distance"].as_u64().unwrap(),
+                e["path"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|p| p.as_str().unwrap())
+                    .collect(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        affected,
+        [
+            ("hier.Leaf.run", 0, vec!["hier.Leaf.run"]),
+            ("hier.helper", 1, vec!["hier.Leaf.run", "hier.helper"]),
+            ("hier.main", 1, vec!["hier.Leaf.run", "hier.main"]),
+            (
+                "hier.orphan",
+                2,
+                vec!["hier.Leaf.run", "hier.helper", "hier.orphan"]
+            ),
+        ]
+    );
+    assert_eq!(impact["affectedEntryPoints"], json!(["hier.main"]));
+    let shallow = run(
+        "analyze-change-impact",
+        json!({"symbol": "hier.Leaf.run", "max_depth": 1}),
+    );
+    assert_eq!(shallow["affectedCount"], 3);
+
+    // Call paths are reported caller-first with the effective callee and kind of each hop.
+    let paths = run("get-call-paths", json!({"to": "hier.Leaf.run"}));
+    assert_eq!(paths["pathCount"], 2);
+    assert_eq!(paths["complete"], true);
+    assert_eq!(
+        paths["paths"][0]["nodes"],
+        json!(["hier.main", "hier.Leaf.run"])
+    );
+    assert_eq!(paths["paths"][0]["hops"][0]["kind"], "dynamic_dispatch");
+    assert_eq!(
+        paths["paths"][1]["nodes"],
+        json!(["hier.orphan", "hier.helper", "hier.Leaf.run"])
+    );
+    assert_eq!(paths["paths"][1]["length"], 2);
+    assert_eq!(paths["paths"][1]["hops"][0]["callee"], "hier.helper");
+    assert_eq!(paths["paths"][1]["hops"][1]["callee"], "hier.Leaf.run");
+    let bounded = run(
+        "get-call-paths",
+        json!({"to": "hier.Leaf.run", "from": "hier.orphan"}),
+    );
+    assert_eq!(bounded["pathCount"], 1);
+    assert_eq!(bounded["paths"][0]["from"], "hier.orphan");
+
+    // Dead code: only the requested window is materialized, counts cover everything.
+    // `make_handler` is dead too: its only call site invokes the handlers it returns.
+    let dead = run("analyze-dead-code", json!({"limit": 1, "offset": 1}));
+    assert_eq!(dead["deadCount"], 3);
+    assert_eq!(dead["total"], 3);
+    assert_eq!(dead["returned"], 1);
+    assert_eq!(dead["truncated"], true);
+    assert_eq!(dead["nextOffset"], 2);
+    assert_eq!(dead["dead"][0]["qualifiedName"], "hier.make_handler");
+    assert_eq!(dead["dead"][0]["deadSubgraphCallers"], json!([]));
+    let dead_all = run("analyze-dead-code", json!({}));
+    assert_eq!(dead_all["dead"][0]["qualifiedName"], "hier.helper");
+    assert_eq!(
+        dead_all["dead"][0]["deadSubgraphCallers"],
+        json!(["hier.orphan"])
+    );
+    assert_eq!(dead_all["dead"][2]["qualifiedName"], "hier.orphan");
+    assert_eq!(dead_all["aliveCount"], 9);
+
+    // Distinct callers group call sites per caller before paging.
+    let callers = run(
+        "get-callers",
+        json!({"name": "hier.Leaf.run", "distinct": true, "limit": 1}),
+    );
+    assert_eq!(callers["callerCount"], 2);
+    assert_eq!(callers["returned"], 1);
+    assert_eq!(callers["nextOffset"], 1);
+    assert_eq!(callers["callers"][0]["caller"], "hier.helper");
+    assert_eq!(callers["callers"][0]["siteCount"], 1);
+    assert_eq!(callers["callers"][0]["callerUsr"], "test::hier.helper");
+
+    // Search is ASCII-case-insensitive over names and qualified names and pages its matches.
+    let search = run(
+        "search-functions",
+        json!({"query": "HANDLER", "limit": 2, "offset": 1}),
+    );
+    assert_eq!(search["totalMatches"], 3);
+    assert_eq!(
+        search["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["qualifiedName"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["hier.handler_b", "hier.make_handler"]
+    );
+    assert_eq!(
+        run("search-functions", json!({"query": "HIER.mid"}))["totalMatches"],
+        2
+    );
+
+    // A misspelled symbol suggests the nearest names, closest edit distance first.
+    let typo = run("lookup-function", json!({"name": "hlper"}));
+    assert_eq!(typo["status"], "not_found");
+    assert_eq!(typo["didYouMean"][0]["qualifiedName"], "hier.helper");
+    let swapped = run("lookup-function", json!({"name": "hier.handler_ab"}));
+    assert_eq!(
+        swapped["didYouMean"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["qualifiedName"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["hier.handler_a", "hier.handler_b"]
+    );
+
+    // Entry-point reachability closes over callees, overrides, classes and module inits.
+    let reachable = megascope::query::compute_reachable_entities(&idx, &[]);
+    assert!(reachable.contains("hier.Leaf.run"));
+    assert!(reachable.contains("hier.Leaf"));
+    assert!(reachable.contains("hier.handler_b"));
+    assert!(!reachable.contains("hier.helper"));
+    let with_extra =
+        megascope::query::compute_reachable_entities(&idx, &["hier.orphan".to_string()]);
+    assert!(with_extra.contains("hier.helper"));
+    assert_eq!(with_extra.len(), reachable.len() + 2);
+}
+
 #[test]
 fn test_corrupted_truncated_and_oversized_snapshots() {
     let shard = make_empty_shard("mod_a", "mod_a.py");

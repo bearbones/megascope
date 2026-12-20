@@ -54,6 +54,56 @@ pub struct ProgramIndex {
     pub imports_by_importer: BTreeMap<String, Vec<usize>>,
     #[serde(skip)]
     pub importers_by_target: BTreeMap<String, Vec<usize>>,
+    /// `override_method_qname -> Vec<base_method_qname>`: the inverse of `method_overrides`,
+    /// with each override's bases in `method_overrides` key order.
+    #[serde(skip)]
+    pub bases_by_override: BTreeMap<String, Vec<String>>,
+    /// `returned_fn_qname -> Vec<factory_qname>`: the inverse of `function_returns`, with each
+    /// function's factories in `function_returns` key order.
+    #[serde(skip)]
+    pub factories_by_returned: BTreeMap<String, Vec<String>>,
+}
+
+/// A call edge as reported through dynamic dispatch and function-pointer joins: the stored
+/// `edge` together with the callee, kind and confidence it takes in that role.
+#[derive(Copy, Clone, Debug)]
+pub struct EffectiveEdge<'a> {
+    pub edge: &'a CallEdge,
+    pub callee: &'a str,
+    pub kind: CallEdgeKind,
+    pub confidence: EdgeConfidence,
+}
+
+impl<'a> EffectiveEdge<'a> {
+    fn direct(edge: &'a CallEdge) -> Self {
+        Self {
+            edge,
+            callee: &edge.callee,
+            kind: edge.kind,
+            confidence: edge.confidence,
+        }
+    }
+
+    fn plausible(edge: &'a CallEdge, callee: &'a str, kind: CallEdgeKind) -> Self {
+        Self {
+            edge,
+            callee,
+            kind,
+            confidence: EdgeConfidence::Plausible,
+        }
+    }
+
+    /// Materializes the edge as an owned `CallEdge` carrying the effective callee, kind and
+    /// confidence.
+    pub fn to_call_edge(&self) -> CallEdge {
+        let mut edge = self.edge.clone();
+        if edge.callee != self.callee {
+            edge.callee = self.callee.to_string();
+        }
+        edge.kind = self.kind;
+        edge.confidence = self.confidence;
+        edge
+    }
 }
 
 impl ProgramIndex {
@@ -639,6 +689,8 @@ impl ProgramIndex {
             callers_by_callee: BTreeMap::new(),
             imports_by_importer: BTreeMap::new(),
             importers_by_target: BTreeMap::new(),
+            bases_by_override: BTreeMap::new(),
+            factories_by_returned: BTreeMap::new(),
         };
         idx.rebuild_lookup_tables();
         idx
@@ -671,6 +723,8 @@ impl ProgramIndex {
         self.callers_by_callee.clear();
         self.imports_by_importer.clear();
         self.importers_by_target.clear();
+        self.bases_by_override.clear();
+        self.factories_by_returned.clear();
 
         for (i, ent) in self.entities.iter().enumerate() {
             self.entity_by_qname.insert(ent.qualified_name.clone(), i);
@@ -706,36 +760,49 @@ impl ProgramIndex {
                 .or_default()
                 .push(i);
         }
+
+        invert_name_lists(&self.method_overrides, &mut self.bases_by_override);
+        invert_name_lists(&self.function_returns, &mut self.factories_by_returned);
     }
 
     /// Returns direct callees of `caller_qname`, expanding dynamic dispatch / MRO overrides
     /// and deferred `FunctionPointerReturn` joins.
     pub fn effective_callees(&self, caller_qname: &str) -> Vec<CallEdge> {
+        self.effective_callee_edges(caller_qname)
+            .iter()
+            .map(EffectiveEdge::to_call_edge)
+            .collect()
+    }
+
+    /// Borrowed form of `effective_callees`: the same edges in the same order, without cloning
+    /// the underlying `CallEdge`s.
+    pub fn effective_callee_edges(&self, caller_qname: &str) -> Vec<EffectiveEdge<'_>> {
         let mut out = Vec::new();
         if let Some(edge_indices) = self.callees_by_caller.get(caller_qname) {
+            out.reserve(edge_indices.len());
             for &idx in edge_indices {
                 let edge = &self.calls[idx];
                 if edge.kind == CallEdgeKind::FunctionPointerReturn {
                     if let Some(targets) = self.function_returns.get(&edge.callee) {
                         for t in targets {
-                            let mut fp_edge = edge.clone();
-                            fp_edge.callee = t.clone();
-                            fp_edge.kind = CallEdgeKind::FunctionPointer;
-                            fp_edge.confidence = EdgeConfidence::Plausible;
-                            out.push(fp_edge);
+                            out.push(EffectiveEdge::plausible(
+                                edge,
+                                t,
+                                CallEdgeKind::FunctionPointer,
+                            ));
                         }
                     }
                     continue;
                 }
-                out.push(edge.clone());
+                out.push(EffectiveEdge::direct(edge));
                 // Expand polymorphic overrides if any exist
                 if let Some(overrides) = self.method_overrides.get(&edge.callee) {
                     for ov in overrides {
-                        let mut dyn_edge = edge.clone();
-                        dyn_edge.callee = ov.clone();
-                        dyn_edge.kind = CallEdgeKind::DynamicDispatch;
-                        dyn_edge.confidence = EdgeConfidence::Plausible;
-                        out.push(dyn_edge);
+                        out.push(EffectiveEdge::plausible(
+                            edge,
+                            ov,
+                            CallEdgeKind::DynamicDispatch,
+                        ));
                     }
                 }
             }
@@ -746,60 +813,69 @@ impl ProgramIndex {
     /// Returns direct callers of `callee_qname`, including callers of a base method that `callee_qname` overrides
     /// and callers invoking a returned function pointer (`FunctionPointerReturn`).
     pub fn effective_callers(&self, callee_qname: &str) -> Vec<CallEdge> {
+        self.effective_caller_edges(callee_qname)
+            .iter()
+            .map(EffectiveEdge::to_call_edge)
+            .collect()
+    }
+
+    /// Borrowed form of `effective_callers`: the same edges in the same order, without cloning
+    /// the underlying `CallEdge`s. Every returned edge reports `callee_qname` as its callee.
+    pub fn effective_caller_edges(&self, callee_qname: &str) -> Vec<EffectiveEdge<'_>> {
         let mut out = Vec::new();
         if let Some(edge_indices) = self.callers_by_callee.get(callee_qname) {
+            out.reserve(edge_indices.len());
             for &idx in edge_indices {
                 let edge = &self.calls[idx];
                 if edge.kind != CallEdgeKind::FunctionPointerReturn {
-                    out.push(edge.clone());
+                    out.push(EffectiveEdge::direct(edge));
                 }
             }
         }
-        // Check if `callee_qname` overrides any base method; if so, callers of the base method
-        // may dynamically dispatch to `callee_qname`.
-        for (base_m, overrides) in &self.method_overrides {
-            if overrides.iter().any(|o| o == callee_qname) {
+        // Callers of a base method that `callee_qname` overrides may dynamically dispatch to it.
+        if let Some((callee, bases)) = self.bases_by_override.get_key_value(callee_qname) {
+            for base_m in bases {
                 if let Some(edge_indices) = self.callers_by_callee.get(base_m) {
                     for &idx in edge_indices {
-                        let mut dyn_edge = self.calls[idx].clone();
-                        dyn_edge.callee = callee_qname.to_string();
-                        dyn_edge.kind = CallEdgeKind::DynamicDispatch;
-                        dyn_edge.confidence = EdgeConfidence::Plausible;
-                        out.push(dyn_edge);
+                        out.push(EffectiveEdge::plausible(
+                            &self.calls[idx],
+                            callee,
+                            CallEdgeKind::DynamicDispatch,
+                        ));
                     }
                 }
             }
         }
-        // Check if `callee_qname` is returned by any factory function invoked via `FunctionPointerReturn`
-        for (factory_fn, returned_targets) in &self.function_returns {
-            if returned_targets.iter().any(|t| t == callee_qname) {
+        // Callers invoking a factory through `FunctionPointerReturn` may reach any function it returns.
+        if let Some((callee, factories)) = self.factories_by_returned.get_key_value(callee_qname) {
+            for factory_fn in factories {
                 if let Some(edge_indices) = self.callers_by_callee.get(factory_fn) {
                     for &idx in edge_indices {
                         let edge = &self.calls[idx];
                         if edge.kind == CallEdgeKind::FunctionPointerReturn {
-                            let mut fp_edge = edge.clone();
-                            fp_edge.callee = callee_qname.to_string();
-                            fp_edge.kind = CallEdgeKind::FunctionPointer;
-                            fp_edge.confidence = EdgeConfidence::Plausible;
-                            out.push(fp_edge);
+                            out.push(EffectiveEdge::plausible(
+                                edge,
+                                callee,
+                                CallEdgeKind::FunctionPointer,
+                            ));
                         }
                     }
                 }
             }
         }
         out.sort_by(|a, b| {
-            a.file
-                .cmp(&b.file)
-                .then_with(|| a.line.cmp(&b.line))
-                .then_with(|| a.column.cmp(&b.column))
-                .then_with(|| a.caller.cmp(&b.caller))
+            a.edge
+                .file
+                .cmp(&b.edge.file)
+                .then_with(|| a.edge.line.cmp(&b.edge.line))
+                .then_with(|| a.edge.column.cmp(&b.edge.column))
+                .then_with(|| a.edge.caller.cmp(&b.edge.caller))
         });
         out.dedup_by(|a, b| {
-            a.file == b.file
-                && a.line == b.line
-                && a.column == b.column
-                && a.caller == b.caller
-                && a.callee == b.callee
+            a.edge.file == b.edge.file
+                && a.edge.line == b.edge.line
+                && a.edge.column == b.edge.column
+                && a.edge.caller == b.edge.caller
         });
         out
     }
@@ -816,6 +892,28 @@ impl ProgramIndex {
             }
         }
         false
+    }
+}
+
+/// Fills `inverse` with `member -> Vec<key>` for every `key -> Vec<member>` entry of `forward`.
+/// Each member lists its keys once, in the key order of `forward`.
+fn invert_name_lists(
+    forward: &BTreeMap<String, Vec<String>>,
+    inverse: &mut BTreeMap<String, Vec<String>>,
+) {
+    for (key, members) in forward {
+        for member in members {
+            match inverse.get_mut(member) {
+                Some(keys) => {
+                    if keys.last() != Some(key) {
+                        keys.push(key.clone());
+                    }
+                }
+                None => {
+                    inverse.insert(member.clone(), vec![key.clone()]);
+                }
+            }
+        }
     }
 }
 

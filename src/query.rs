@@ -1,9 +1,9 @@
 use crate::diff::analyze_change_impact;
-use crate::graph::ProgramIndex;
+use crate::graph::{EffectiveEdge, ProgramIndex};
 use crate::model::*;
 use crate::snapshot::SectionSelection;
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 /// Normalizes tool names so hyphenated (`get-callers`) and underscored (`get_callers`) forms both work.
 pub fn normalize_tool_name(name: &str) -> String {
@@ -532,23 +532,27 @@ fn suggest_entities(query: &str, index: &ProgramIndex, max_suggestions: usize) -
         .unwrap_or(query);
     let q_lower = query.to_ascii_lowercase();
     let tail_lower = tail.to_ascii_lowercase();
+    let threshold = (tail_lower.len() / 3).clamp(1, 3);
+    let tail_chars = tail_lower.chars().count();
+    let mut distance_to_tail = EditDistance::new(&tail_lower);
+    let mut folded = AsciiFold::default();
 
     let mut scored: Vec<(usize, &EntityNode)> = Vec::new();
     for ent in &index.entities {
         if ent.kind == EntityKind::Module {
             continue;
         }
-        let name_lower = ent.name.to_ascii_lowercase();
-        let qn_lower = ent.qualified_name.to_ascii_lowercase();
-        if qn_lower.contains(&q_lower) || name_lower.contains(&tail_lower) {
-            let dist = edit_distance(&name_lower, &tail_lower);
+        if folded.contains(&ent.qualified_name, &q_lower) || folded.contains(&ent.name, &tail_lower)
+        {
+            let dist = distance_to_tail.distance_ignore_ascii_case(&ent.name);
             scored.push((dist, ent));
-            continue;
-        }
-        let dist = edit_distance(&name_lower, &tail_lower);
-        let threshold = (tail_lower.len() / 3).clamp(1, 3);
-        if dist <= threshold {
-            scored.push((dist + 1, ent));
+        } else if ent.name.chars().count().abs_diff(tail_chars) <= threshold {
+            // An edit distance is at least the difference in length, so only names within
+            // `threshold` characters of the tail's length can score within `threshold`.
+            let dist = distance_to_tail.distance_ignore_ascii_case(&ent.name);
+            if dist <= threshold {
+                scored.push((dist + 1, ent));
+            }
         }
     }
     scored.sort_by(|(da, ea), (db, eb)| {
@@ -569,31 +573,73 @@ fn suggest_entities(query: &str, index: &ProgramIndex, max_suggestions: usize) -
         .collect()
 }
 
-fn edit_distance(a: &str, b: &str) -> usize {
-    let ac: Vec<char> = a.chars().collect();
-    let bc: Vec<char> = b.chars().collect();
-    let m = ac.len();
-    let n = bc.len();
-    let mut dp = vec![vec![0usize; n + 1]; m + 1];
-    for (i, row) in dp.iter_mut().enumerate().take(m + 1) {
-        row[0] = i;
+/// ASCII-case-insensitive substring search that reuses one buffer for the folded haystacks.
+#[derive(Default)]
+struct AsciiFold {
+    folded: String,
+}
+
+impl AsciiFold {
+    /// Whether `haystack.to_ascii_lowercase()` contains `needle_lower`, which must already be
+    /// ASCII-lowercased.
+    fn contains(&mut self, haystack: &str, needle_lower: &str) -> bool {
+        if haystack.len() < needle_lower.len() {
+            return false;
+        }
+        self.folded.clear();
+        self.folded.push_str(haystack);
+        self.folded.make_ascii_lowercase();
+        self.folded.contains(needle_lower)
     }
-    for (j, val) in dp[0].iter_mut().enumerate().take(n + 1) {
-        *val = j;
-    }
-    for i in 1..=m {
-        for j in 1..=n {
-            let cost = usize::from(ac[i - 1] != bc[j - 1]);
-            let mut best = (dp[i - 1][j] + 1)
-                .min(dp[i][j - 1] + 1)
-                .min(dp[i - 1][j - 1] + cost);
-            if i > 1 && j > 1 && ac[i - 1] == bc[j - 2] && ac[i - 2] == bc[j - 1] {
-                best = best.min(dp[i - 2][j - 2] + 1);
-            }
-            dp[i][j] = best;
+}
+
+/// Optimal-string-alignment edit distance (insert, delete, substitute, adjacent transposition)
+/// from many candidate strings to one fixed target, reusing its row buffers across candidates.
+struct EditDistance {
+    target: Vec<char>,
+    candidate: Vec<char>,
+    /// DP rows for candidate prefixes of length `i - 2`, `i - 1` and `i`.
+    rows: [Vec<usize>; 3],
+}
+
+impl EditDistance {
+    fn new(target: &str) -> Self {
+        let target: Vec<char> = target.chars().collect();
+        let width = target.len() + 1;
+        Self {
+            target,
+            candidate: Vec::new(),
+            rows: [vec![0; width], vec![0; width], vec![0; width]],
         }
     }
-    dp[m][n]
+
+    /// Distance from the ASCII-lowercased `candidate` to the target.
+    fn distance_ignore_ascii_case(&mut self, candidate: &str) -> usize {
+        self.candidate.clear();
+        self.candidate
+            .extend(candidate.chars().map(|c| c.to_ascii_lowercase()));
+        let ac = &self.candidate;
+        let bc = &self.target;
+        let n = bc.len();
+        let [prev2, prev, cur] = &mut self.rows;
+        for (j, val) in prev.iter_mut().enumerate() {
+            *val = j;
+        }
+        for i in 1..=ac.len() {
+            cur[0] = i;
+            for j in 1..=n {
+                let cost = usize::from(ac[i - 1] != bc[j - 1]);
+                let mut best = (prev[j] + 1).min(cur[j - 1] + 1).min(prev[j - 1] + cost);
+                if i > 1 && j > 1 && ac[i - 1] == bc[j - 2] && ac[i - 2] == bc[j - 1] {
+                    best = best.min(prev2[j - 2] + 1);
+                }
+                cur[j] = best;
+            }
+            std::mem::swap(prev2, prev);
+            std::mem::swap(prev, cur);
+        }
+        prev[n]
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -637,19 +683,19 @@ fn parse_page(
     Ok(PageWindow { limit, offset })
 }
 
-fn apply_page<T: Clone>(
-    items: &[T],
+/// Stamps the paging envelope for `total` records onto `out_obj` and returns the index range
+/// of the requested page, so callers materialize only the records they return.
+fn page_range(
+    total: usize,
     page: &PageWindow,
     out_obj: &mut Map<String, Value>,
-) -> Vec<T> {
-    let total = items.len();
-    let sliced: Vec<T> = if page.limit == 0 || page.offset >= total {
-        Vec::new()
+) -> std::ops::Range<usize> {
+    let range = if page.limit == 0 || page.offset >= total {
+        0..0
     } else {
-        let end = (page.offset + page.limit).min(total);
-        items[page.offset..end].to_vec()
+        page.offset..(page.offset + page.limit).min(total)
     };
-    let returned = sliced.len();
+    let returned = range.len();
     let truncated = page.offset + returned < total;
 
     out_obj.insert("total".to_string(), json!(total));
@@ -661,7 +707,7 @@ fn apply_page<T: Clone>(
     if truncated && page.limit > 0 {
         out_obj.insert("nextOffset".to_string(), json!(page.offset + returned));
     }
-    sliced
+    range
 }
 
 fn get_bool_arg(args: &Map<String, Value>, key: &str, default: bool) -> bool {
@@ -703,67 +749,61 @@ fn tool_get_callers(args: &Map<String, Value>, index: &ProgramIndex) -> Value {
     };
     let distinct = get_bool_arg(args, "distinct", false);
 
-    let edges = index.effective_callers(&target_qname);
-    let mut records: Vec<Value> = if distinct {
-        let mut by_caller: BTreeMap<String, (CallEdge, usize)> = BTreeMap::new();
-        for e in edges {
-            let entry = by_caller.entry(e.caller.clone()).or_insert((e, 0));
-            entry.1 += 1;
+    let usr_of = |qname: &str| {
+        index
+            .entity_by_qname
+            .get(qname)
+            .map(|&i| index.entities[i].usr.as_str())
+    };
+    let edges = index.effective_caller_edges(&target_qname);
+    let mut out = Map::new();
+    out.insert("target".to_string(), json!(target_qname));
+    let records: Vec<Value> = if distinct {
+        let mut by_caller: BTreeMap<&str, (EffectiveEdge, usize)> = BTreeMap::new();
+        for e in &edges {
+            by_caller.entry(&e.edge.caller).or_insert((*e, 0)).1 += 1;
         }
-        by_caller
-            .into_values()
+        let groups: Vec<(EffectiveEdge, usize)> = by_caller.into_values().collect();
+        out.insert("callerCount".to_string(), json!(groups.len()));
+        out.insert("distinct".to_string(), json!(true));
+        groups[page_range(groups.len(), &page, &mut out)]
+            .iter()
             .map(|(e, count)| {
-                let caller_usr = index
-                    .entity_by_qname
-                    .get(&e.caller)
-                    .map(|&i| index.entities[i].usr.clone());
                 json!({
-                    "caller": e.caller,
-                    "callerUsr": caller_usr,
+                    "caller": e.edge.caller,
+                    "callerUsr": usr_of(&e.edge.caller),
                     "callee": e.callee,
-                    "file": e.file,
-                    "line": e.line,
-                    "column": e.column,
+                    "file": e.edge.file,
+                    "line": e.edge.line,
+                    "column": e.edge.column,
                     "kind": e.kind,
                     "confidence": e.confidence,
-                    "executionContext": e.execution_context,
-                    "isAwaited": e.is_awaited,
+                    "executionContext": e.edge.execution_context,
+                    "isAwaited": e.edge.is_awaited,
                     "siteCount": count,
                 })
             })
             .collect()
     } else {
-        edges
-            .into_iter()
+        out.insert("callerCount".to_string(), json!(edges.len()));
+        edges[page_range(edges.len(), &page, &mut out)]
+            .iter()
             .map(|e| {
-                let caller_usr = index
-                    .entity_by_qname
-                    .get(&e.caller)
-                    .map(|&i| index.entities[i].usr.clone());
                 json!({
-                    "caller": e.caller,
-                    "callerUsr": caller_usr,
+                    "caller": e.edge.caller,
+                    "callerUsr": usr_of(&e.edge.caller),
                     "callee": e.callee,
-                    "file": e.file,
-                    "line": e.line,
-                    "column": e.column,
+                    "file": e.edge.file,
+                    "line": e.edge.line,
+                    "column": e.edge.column,
                     "kind": e.kind,
                     "confidence": e.confidence,
-                    "executionContext": e.execution_context,
-                    "isAwaited": e.is_awaited,
+                    "executionContext": e.edge.execution_context,
+                    "isAwaited": e.edge.is_awaited,
                 })
             })
             .collect()
     };
-
-    let caller_count = records.len();
-    let mut out = Map::new();
-    out.insert("target".to_string(), json!(target_qname));
-    out.insert("callerCount".to_string(), json!(caller_count));
-    if distinct {
-        out.insert("distinct".to_string(), json!(true));
-    }
-    records = apply_page(&records, &page, &mut out);
     out.insert("callers".to_string(), Value::Array(records));
     Value::Object(out)
 }
@@ -781,67 +821,61 @@ fn tool_get_callees(args: &Map<String, Value>, index: &ProgramIndex) -> Value {
     };
     let distinct = get_bool_arg(args, "distinct", false);
 
-    let edges = index.effective_callees(&caller_qname);
-    let mut records: Vec<Value> = if distinct {
-        let mut by_callee: BTreeMap<String, (CallEdge, usize)> = BTreeMap::new();
-        for e in edges {
-            let entry = by_callee.entry(e.callee.clone()).or_insert((e, 0));
-            entry.1 += 1;
+    let usr_of = |qname: &str| {
+        index
+            .entity_by_qname
+            .get(qname)
+            .map(|&i| index.entities[i].usr.as_str())
+    };
+    let edges = index.effective_callee_edges(&caller_qname);
+    let mut out = Map::new();
+    out.insert("caller".to_string(), json!(caller_qname));
+    let records: Vec<Value> = if distinct {
+        let mut by_callee: BTreeMap<&str, (EffectiveEdge, usize)> = BTreeMap::new();
+        for e in &edges {
+            by_callee.entry(e.callee).or_insert((*e, 0)).1 += 1;
         }
-        by_callee
-            .into_values()
+        let groups: Vec<(EffectiveEdge, usize)> = by_callee.into_values().collect();
+        out.insert("calleeCount".to_string(), json!(groups.len()));
+        out.insert("distinct".to_string(), json!(true));
+        groups[page_range(groups.len(), &page, &mut out)]
+            .iter()
             .map(|(e, count)| {
-                let callee_usr = index
-                    .entity_by_qname
-                    .get(&e.callee)
-                    .map(|&i| index.entities[i].usr.clone());
                 json!({
-                    "caller": e.caller,
+                    "caller": e.edge.caller,
                     "callee": e.callee,
-                    "calleeUsr": callee_usr,
-                    "file": e.file,
-                    "line": e.line,
-                    "column": e.column,
+                    "calleeUsr": usr_of(e.callee),
+                    "file": e.edge.file,
+                    "line": e.edge.line,
+                    "column": e.edge.column,
                     "kind": e.kind,
                     "confidence": e.confidence,
-                    "executionContext": e.execution_context,
-                    "isAwaited": e.is_awaited,
+                    "executionContext": e.edge.execution_context,
+                    "isAwaited": e.edge.is_awaited,
                     "siteCount": count,
                 })
             })
             .collect()
     } else {
-        edges
-            .into_iter()
+        out.insert("calleeCount".to_string(), json!(edges.len()));
+        edges[page_range(edges.len(), &page, &mut out)]
+            .iter()
             .map(|e| {
-                let callee_usr = index
-                    .entity_by_qname
-                    .get(&e.callee)
-                    .map(|&i| index.entities[i].usr.clone());
                 json!({
-                    "caller": e.caller,
+                    "caller": e.edge.caller,
                     "callee": e.callee,
-                    "calleeUsr": callee_usr,
-                    "file": e.file,
-                    "line": e.line,
-                    "column": e.column,
+                    "calleeUsr": usr_of(e.callee),
+                    "file": e.edge.file,
+                    "line": e.edge.line,
+                    "column": e.edge.column,
                     "kind": e.kind,
                     "confidence": e.confidence,
-                    "executionContext": e.execution_context,
-                    "isAwaited": e.is_awaited,
+                    "executionContext": e.edge.execution_context,
+                    "isAwaited": e.edge.is_awaited,
                 })
             })
             .collect()
     };
-
-    let callee_count = records.len();
-    let mut out = Map::new();
-    out.insert("caller".to_string(), json!(caller_qname));
-    out.insert("calleeCount".to_string(), json!(callee_count));
-    if distinct {
-        out.insert("distinct".to_string(), json!(true));
-    }
-    records = apply_page(&records, &page, &mut out);
     out.insert("callees".to_string(), Value::Array(records));
     Value::Object(out)
 }
@@ -872,85 +906,96 @@ fn tool_get_call_paths(args: &Map<String, Value>, index: &ProgramIndex) -> Value
         None
     };
 
+    /// One reverse hop of a candidate path; `parent` is the hop made just before it.
+    struct Hop<'a> {
+        edge: EffectiveEdge<'a>,
+        parent: Option<usize>,
+    }
+
     let mut paths: Vec<Value> = Vec::new();
-    let mut queue: VecDeque<(String, Vec<CallEdge>, BTreeSet<String>)> = VecDeque::new();
-    let mut init_visited = BTreeSet::new();
-    init_visited.insert(to_qname.clone());
-    queue.push_back((to_qname.clone(), Vec::new(), init_visited));
-    let mut visit_counts: BTreeMap<String, usize> = BTreeMap::new();
+    // Every queued path is a chain of `hops` ending at `tail`; the nodes already on a path are
+    // the target plus the callers along its chain.
+    let mut hops: Vec<Hop> = Vec::new();
+    let mut queue: VecDeque<(&str, Option<usize>, usize)> = VecDeque::new();
+    queue.push_back((to_qname.as_str(), None, 0));
+    let mut visit_counts: HashMap<&str, usize> = HashMap::new();
     let mut expansions = 0usize;
     let mut truncated = false;
 
-    while let Some((cur, rev_edges, visited)) = queue.pop_front() {
+    while let Some((cur, tail, depth)) = queue.pop_front() {
         if paths.len() >= max_paths || expansions >= 4000 {
             truncated = true;
             break;
         }
         expansions += 1;
-        let callers = index.effective_callers(&cur);
-        if !rev_edges.is_empty() {
+        let callers = index.effective_caller_edges(cur);
+        if let Some(last_hop) = tail {
             let is_match = match &from_qname {
-                Some(f) => &cur == f,
+                Some(f) => cur == f,
                 None => {
                     callers.is_empty()
                         || index
                             .entity_by_qname
-                            .get(&cur)
+                            .get(cur)
                             .is_some_and(|&i| index.entities[i].is_entry_point)
                 }
             };
             if is_match {
-                let mut forward_edges = rev_edges.clone();
-                forward_edges.reverse();
-                let mut nodes = vec![forward_edges[0].caller.clone()];
-                let hops: Vec<Value> = forward_edges
-                    .iter()
-                    .map(|e| {
-                        nodes.push(e.callee.clone());
-                        json!({
-                            "caller": e.caller,
-                            "callee": e.callee,
-                            "file": e.file,
-                            "line": e.line,
-                            "column": e.column,
-                            "kind": e.kind,
-                            "confidence": e.confidence,
-                            "executionContext": e.execution_context,
-                        })
-                    })
-                    .collect();
+                // Walking the chain from its tail yields the hops in forward (caller-first) order.
+                let mut nodes = vec![hops[last_hop].edge.edge.caller.clone()];
+                let mut hop_records: Vec<Value> = Vec::with_capacity(depth);
+                let mut at = tail;
+                while let Some(h) = at {
+                    let e = &hops[h].edge;
+                    nodes.push(e.callee.to_string());
+                    hop_records.push(json!({
+                        "caller": e.edge.caller,
+                        "callee": e.callee,
+                        "file": e.edge.file,
+                        "line": e.edge.line,
+                        "column": e.edge.column,
+                        "kind": e.kind,
+                        "confidence": e.confidence,
+                        "executionContext": e.edge.execution_context,
+                    }));
+                    at = hops[h].parent;
+                }
                 paths.push(json!({
                     "from": nodes.first().cloned().unwrap_or_default(),
                     "to": to_qname,
-                    "length": hops.len(),
+                    "length": hop_records.len(),
                     "nodes": nodes,
-                    "hops": hops,
+                    "hops": hop_records,
                 }));
                 if from_qname.is_some() {
                     continue;
                 }
             }
         }
-        if rev_edges.len() >= max_depth {
+        if depth >= max_depth {
             if !callers.is_empty() {
                 truncated = true;
             }
             continue;
         }
         for edge in callers {
-            if visited.contains(&edge.caller) {
+            let caller = edge.edge.caller.as_str();
+            let mut on_path = caller == to_qname;
+            let mut at = tail;
+            while let (false, Some(h)) = (on_path, at) {
+                on_path = hops[h].edge.edge.caller == caller;
+                at = hops[h].parent;
+            }
+            if on_path {
                 continue;
             }
-            let vc = visit_counts.entry(edge.caller.clone()).or_insert(0);
-            if *vc >= 2 && from_qname.as_deref() != Some(edge.caller.as_str()) {
+            let vc = visit_counts.entry(caller).or_insert(0);
+            if *vc >= 2 && from_qname.as_deref() != Some(caller) {
                 continue;
             }
             *vc += 1;
-            let mut next_vis = visited.clone();
-            next_vis.insert(edge.caller.clone());
-            let mut next_edges = rev_edges.clone();
-            next_edges.push(edge.clone());
-            queue.push_back((edge.caller, next_edges, next_vis));
+            hops.push(Hop { edge, parent: tail });
+            queue.push_back((caller, Some(hops.len() - 1), depth + 1));
         }
     }
 
@@ -971,7 +1016,7 @@ fn tool_get_call_hierarchy(args: &Map<String, Value>, index: &ProgramIndex) -> V
             return json!({
                 "qualifiedName": ep,
                 "kind": "external",
-                "incomingCallers": index.effective_callers(&ep).into_iter().map(|e| e.caller).collect::<Vec<_>>(),
+                "incomingCallers": index.effective_caller_edges(&ep).iter().map(|e| e.edge.caller.as_str()).collect::<Vec<_>>(),
             });
         }
         Ok(ResolvedTarget::Ambiguous(v)) | Ok(ResolvedTarget::NotFound(v)) => return v,
@@ -1010,16 +1055,16 @@ fn tool_get_call_hierarchy(args: &Map<String, Value>, index: &ProgramIndex) -> V
             "methodOverrides": class_overrides,
         })
     } else {
-        let callers: Vec<String> = index
-            .effective_callers(&ent.qualified_name)
-            .into_iter()
-            .map(|e| e.caller)
+        let callers: Vec<&str> = index
+            .effective_caller_edges(&ent.qualified_name)
+            .iter()
+            .map(|e| e.edge.caller.as_str())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let callees: Vec<String> = index
-            .effective_callees(&ent.qualified_name)
-            .into_iter()
+        let callees: Vec<&str> = index
+            .effective_callee_edges(&ent.qualified_name)
+            .iter()
             .map(|e| e.callee)
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -1054,7 +1099,7 @@ fn tool_get_import_graph(args: &Map<String, Value>, index: &ProgramIndex) -> Val
         .or_else(|| args.get("name"))
         .and_then(|v| v.as_str());
 
-    let filtered: Vec<Value> = index
+    let filtered: Vec<&ImportEdge> = index
         .imports
         .iter()
         .filter(|imp| {
@@ -1067,6 +1112,12 @@ fn tool_get_import_graph(args: &Map<String, Value>, index: &ProgramIndex) -> Val
                 true
             }
         })
+        .collect();
+
+    let mut out = Map::new();
+    out.insert("importCount".to_string(), json!(filtered.len()));
+    let paged: Vec<Value> = filtered[page_range(filtered.len(), &page, &mut out)]
+        .iter()
         .map(|imp| {
             json!({
                 "importerModule": imp.importer_module,
@@ -1079,11 +1130,6 @@ fn tool_get_import_graph(args: &Map<String, Value>, index: &ProgramIndex) -> Val
             })
         })
         .collect();
-
-    let import_count = filtered.len();
-    let mut out = Map::new();
-    out.insert("importCount".to_string(), json!(import_count));
-    let paged = apply_page(&filtered, &page, &mut out);
     out.insert("imports".to_string(), Value::Array(paged));
     Value::Object(out)
 }
@@ -1110,74 +1156,97 @@ fn tool_get_import_chains(args: &Map<String, Value>, index: &ProgramIndex) -> Va
     let max_depth = get_usize_arg(args, "max_depth", 15, 64);
     let max_paths = get_usize_arg(args, "max_paths", 50, 500);
 
-    let mut adj: BTreeMap<String, Vec<&ImportEdge>> = BTreeMap::new();
-    let mut all_importers = BTreeSet::new();
+    // Outgoing import edges per importer; the keys double as the sorted list of start modules.
+    let mut adj: BTreeMap<&str, Vec<&ImportEdge>> = BTreeMap::new();
     for imp in &index.imports {
         if !include_tc && imp.is_type_checking {
             continue;
         }
-        adj.entry(imp.importer_module.clone())
-            .or_default()
-            .push(imp);
-        all_importers.insert(imp.importer_module.clone());
+        adj.entry(&imp.importer_module).or_default().push(imp);
     }
 
-    let start_modules: Vec<String> = if let Some(ref fm) = from_mod {
-        vec![fm.clone()]
+    let start_modules: Vec<&str> = if let Some(ref fm) = from_mod {
+        vec![fm.as_str()]
     } else {
-        all_importers.into_iter().collect()
+        adj.keys().copied().collect()
     };
 
-    let matches_target = |m: &str| -> bool { m == to_mod || m.starts_with(&format!("{to_mod}.")) };
+    let to_prefix = format!("{to_mod}.");
+    let matches_target = |m: &str| -> bool { m == to_mod || m.starts_with(&to_prefix) };
+
+    /// One import edge of a candidate chain; `parent` is the edge followed just before it.
+    struct Link<'a> {
+        imp: &'a ImportEdge,
+        parent: Option<usize>,
+    }
 
     let mut chains: Vec<Value> = Vec::new();
     let mut truncated = false;
+    let mut links: Vec<Link> = Vec::new();
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut seen_targets: HashSet<&str> = HashSet::new();
 
     'outer: for start in start_modules {
-        if matches_target(&start) {
+        if matches_target(start) {
             continue;
         }
-        let mut queue: VecDeque<(String, Vec<String>, Vec<Value>)> = VecDeque::new();
-        let mut visited = BTreeSet::new();
-        visited.insert(start.clone());
-        queue.push_back((start.clone(), vec![start], Vec::new()));
+        links.clear();
+        visited.clear();
+        visited.insert(start);
+        let mut queue: VecDeque<(&str, Option<usize>, usize)> = VecDeque::new();
+        queue.push_back((start, None, 0));
 
-        while let Some((cur, mod_chain, edge_hops)) = queue.pop_front() {
+        while let Some((cur, tail, depth)) = queue.pop_front() {
             if chains.len() >= max_paths {
                 truncated = true;
                 break 'outer;
             }
-            if edge_hops.len() >= max_depth {
+            if depth >= max_depth {
                 continue;
             }
-            let Some(out_edges) = adj.get(&cur) else {
+            let Some(out_edges) = adj.get(cur) else {
                 continue;
             };
-            let mut seen_targets = BTreeSet::new();
-            for imp in out_edges {
-                if !seen_targets.insert(imp.target_module.clone()) {
+            seen_targets.clear();
+            for &imp in out_edges {
+                let target = imp.target_module.as_str();
+                if !seen_targets.insert(target) {
                     continue;
                 }
-                let mut next_mods = mod_chain.clone();
-                next_mods.push(imp.target_module.clone());
-                let mut next_hops = edge_hops.clone();
-                next_hops.push(json!({
-                    "from": imp.importer_module,
-                    "to": imp.target_module,
-                    "symbol": imp.imported_symbol,
-                    "file": imp.file,
-                    "line": imp.line,
-                    "isTypeChecking": imp.is_type_checking,
-                    "isLazy": imp.is_lazy,
-                }));
 
-                if matches_target(&imp.target_module) {
+                if matches_target(target) {
+                    // The chain is `imp` preceded by the links from `tail` back to `start`.
+                    let mut chain: Vec<&ImportEdge> = Vec::with_capacity(depth + 1);
+                    chain.push(imp);
+                    let mut at = tail;
+                    while let Some(l) = at {
+                        chain.push(links[l].imp);
+                        at = links[l].parent;
+                    }
+                    chain.reverse();
+                    let mut modules: Vec<&str> = Vec::with_capacity(chain.len() + 1);
+                    modules.push(start);
+                    modules.extend(chain.iter().map(|hop| hop.target_module.as_str()));
+                    let hops: Vec<Value> = chain
+                        .iter()
+                        .map(|hop| {
+                            json!({
+                                "from": hop.importer_module,
+                                "to": hop.target_module,
+                                "symbol": hop.imported_symbol,
+                                "file": hop.file,
+                                "line": hop.line,
+                                "isTypeChecking": hop.is_type_checking,
+                                "isLazy": hop.is_lazy,
+                            })
+                        })
+                        .collect();
                     chains.push(json!({
-                        "from": next_mods.first().cloned().unwrap_or_default(),
-                        "to": imp.target_module,
-                        "length": next_hops.len(),
-                        "modules": next_mods,
-                        "hops": next_hops,
+                        "from": start,
+                        "to": target,
+                        "length": hops.len(),
+                        "modules": modules,
+                        "hops": hops,
                     }));
                     if chains.len() >= max_paths {
                         truncated = true;
@@ -1186,8 +1255,9 @@ fn tool_get_import_chains(args: &Map<String, Value>, index: &ProgramIndex) -> Va
                     continue;
                 }
 
-                if visited.insert(imp.target_module.clone()) {
-                    queue.push_back((imp.target_module.clone(), next_mods, next_hops));
+                if visited.insert(target) {
+                    links.push(Link { imp, parent: tail });
+                    queue.push_back((target, Some(links.len() - 1), depth + 1));
                 }
             }
         }
@@ -1258,17 +1328,20 @@ fn tool_query_throw_propagation(
     let mut uncaught_count = 0usize;
     let mut truncated = false;
 
-    let mut queue: VecDeque<(String, Vec<String>)> = VecDeque::new();
-    let mut visited = BTreeSet::new();
-    visited.insert(ent.qualified_name.clone());
-    queue.push_back((ent.qualified_name.clone(), vec![ent.qualified_name.clone()]));
+    let mut queue: VecDeque<(&str, Vec<String>)> = VecDeque::new();
+    let mut visited: HashSet<&str> = HashSet::new();
+    visited.insert(ent.qualified_name.as_str());
+    queue.push_back((
+        ent.qualified_name.as_str(),
+        vec![ent.qualified_name.clone()],
+    ));
 
     while let Some((cur, chain)) = queue.pop_front() {
         if paths.len() >= max_paths {
             truncated = true;
             break;
         }
-        let callers = index.effective_callers(&cur);
+        let callers = index.effective_caller_edges(cur);
         if callers.is_empty() && chain.len() > 1 {
             uncaught_count += 1;
             paths.push(json!({
@@ -1283,13 +1356,14 @@ fn tool_query_throw_propagation(
             truncated = true;
             continue;
         }
-        for edge in callers {
+        for e in &callers {
+            let edge = e.edge;
             let ctx = index.contexts.get(edge.context_id as usize);
             let catching_handler = ctx.and_then(|c| find_catching_handler(c, &raised_types));
-            let mut next_chain = chain.clone();
-            next_chain.push(edge.caller.clone());
 
             if let Some((handler_line, caught_tys)) = catching_handler {
+                let mut next_chain = chain.clone();
+                next_chain.push(edge.caller.clone());
                 caught_count += 1;
                 paths.push(json!({
                     "outcome": "caught",
@@ -1300,8 +1374,10 @@ fn tool_query_throw_propagation(
                     "file": edge.file,
                     "path": next_chain,
                 }));
-            } else if visited.insert(edge.caller.clone()) {
-                queue.push_back((edge.caller, next_chain));
+            } else if visited.insert(edge.caller.as_str()) {
+                let mut next_chain = chain.clone();
+                next_chain.push(edge.caller.clone());
+                queue.push_back((edge.caller.as_str(), next_chain));
             }
         }
     }
@@ -1398,25 +1474,26 @@ fn tool_query_nearest_catches(args: &Map<String, Value>, index: &ProgramIndex) -
 fn build_nearest_catches(start_qname: &str, index: &ProgramIndex, max_depth: usize) -> Value {
     let mut catches = Vec::new();
     let mut uncaught_entry_points = Vec::new();
-    let mut queue: VecDeque<(String, usize, Vec<String>)> = VecDeque::new();
-    let mut visited = BTreeSet::new();
-    visited.insert(start_qname.to_string());
-    queue.push_back((start_qname.to_string(), 0, vec![start_qname.to_string()]));
+    let mut queue: VecDeque<(&str, usize, Vec<String>)> = VecDeque::new();
+    let mut visited: HashSet<&str> = HashSet::new();
+    visited.insert(start_qname);
+    queue.push_back((start_qname, 0, vec![start_qname.to_string()]));
 
     while let Some((cur, dist, path)) = queue.pop_front() {
         if dist >= max_depth {
             continue;
         }
-        let callers = index.effective_callers(&cur);
+        let callers = index.effective_caller_edges(cur);
         if callers.is_empty() && dist > 0 {
             uncaught_entry_points.push(cur);
             continue;
         }
-        for edge in callers {
-            let mut next_path = path.clone();
-            next_path.push(edge.caller.clone());
+        for e in &callers {
+            let edge = e.edge;
             if let Some(ctx) = index.contexts.get(edge.context_id as usize) {
                 if !ctx.try_scopes.is_empty() {
+                    let mut next_path = path.clone();
+                    next_path.push(edge.caller.clone());
                     for ts in &ctx.try_scopes {
                         for h in &ts.handlers {
                             catches.push(json!({
@@ -1435,8 +1512,10 @@ fn build_nearest_catches(start_qname: &str, index: &ProgramIndex, max_depth: usi
                     continue;
                 }
             }
-            if visited.insert(edge.caller.clone()) {
-                queue.push_back((edge.caller, dist + 1, next_path));
+            if visited.insert(edge.caller.as_str()) {
+                let mut next_path = path.clone();
+                next_path.push(edge.caller.clone());
+                queue.push_back((edge.caller.as_str(), dist + 1, next_path));
             }
         }
     }
@@ -1518,52 +1597,72 @@ fn tool_query_async_hazards(args: &Map<String, Value>, index: &ProgramIndex) -> 
             .collect()
     };
 
-    let mut hazards = Vec::new();
-    for root in async_roots {
-        let mut queue: VecDeque<(String, Vec<String>, Option<CallEdge>)> = VecDeque::new();
-        let mut visited = BTreeSet::new();
-        let mut reported_callees = BTreeSet::new();
-        visited.insert(root.qualified_name.clone());
-        queue.push_back((
-            root.qualified_name.clone(),
-            vec![root.qualified_name.clone()],
-            None,
-        ));
+    /// A function reached from the async root; `parent` is the function that called it.
+    struct Reached<'a> {
+        name: &'a str,
+        parent: Option<usize>,
+    }
 
-        while let Some((cur, path, first_edge)) = queue.pop_front() {
-            if path.len() > max_depth + 1 {
+    let mut hazards = Vec::new();
+    let mut reached: Vec<Reached> = Vec::new();
+    let mut visited: HashSet<&str> = HashSet::new();
+    let mut reported_callees: HashSet<&str> = HashSet::new();
+    for root in async_roots {
+        // Queue entries: index into `reached`, call depth, and the root's own call site that
+        // leads to this function.
+        let mut queue: VecDeque<(usize, usize, Option<&CallEdge>)> = VecDeque::new();
+        reached.clear();
+        visited.clear();
+        reported_callees.clear();
+        visited.insert(root.qualified_name.as_str());
+        reached.push(Reached {
+            name: &root.qualified_name,
+            parent: None,
+        });
+        queue.push_back((0, 0, None));
+
+        while let Some((cur, depth, first_edge)) = queue.pop_front() {
+            if depth > max_depth {
                 continue;
             }
-            for edge in index.effective_callees(&cur) {
-                if edge.kind == CallEdgeKind::HigherOrderCallback {
+            for e in index.effective_callee_edges(reached[cur].name) {
+                if e.kind == CallEdgeKind::HigherOrderCallback {
                     continue;
                 }
-                let mut next_path = path.clone();
-                next_path.push(edge.callee.clone());
-                let root_edge = first_edge.clone().unwrap_or_else(|| edge.clone());
+                let root_edge = first_edge.unwrap_or(e.edge);
 
-                if let Some(hazard_kind) = is_blocking_callee(&edge.callee) {
-                    if reported_callees.insert(edge.callee.clone()) {
+                if let Some(hazard_kind) = is_blocking_callee(e.callee) {
+                    if reported_callees.insert(e.callee) {
+                        let mut path: Vec<&str> = Vec::with_capacity(depth + 2);
+                        path.push(e.callee);
+                        let mut at = Some(cur);
+                        while let Some(r) = at {
+                            path.push(reached[r].name);
+                            at = reached[r].parent;
+                        }
+                        path.reverse();
                         hazards.push(json!({
                             "asyncOrigin": root.qualified_name,
-                            "blockingCallee": edge.callee,
+                            "blockingCallee": e.callee,
                             "hazardKind": hazard_kind,
-                            "hops": next_path.len() - 1,
-                            "path": next_path,
+                            "hops": path.len() - 1,
+                            "path": path,
                             "file": root_edge.file,
                             "line": root_edge.line,
                             "column": root_edge.column,
-                            "blockingSiteFile": edge.file,
-                            "blockingSiteLine": edge.line,
+                            "blockingSiteFile": e.edge.file,
+                            "blockingSiteLine": e.edge.line,
                         }));
                     }
                     continue;
                 }
 
-                if index.entity_by_qname.contains_key(&edge.callee)
-                    && visited.insert(edge.callee.clone())
-                {
-                    queue.push_back((edge.callee, next_path, Some(root_edge)));
+                if index.entity_by_qname.contains_key(e.callee) && visited.insert(e.callee) {
+                    reached.push(Reached {
+                        name: e.callee,
+                        parent: Some(cur),
+                    });
+                    queue.push_back((reached.len() - 1, depth + 1, Some(root_edge)));
                 }
             }
         }
@@ -1613,30 +1712,32 @@ fn tool_query_context_managers(args: &Map<String, Value>, index: &ProgramIndex) 
         None
     };
 
-    let mut sites = Vec::new();
-    for ctx in &index.contexts {
-        if ctx.with_scopes.is_empty() {
-            continue;
-        }
-        if let Some(ref fq) = filter_qname {
-            if &ctx.caller != fq && &ctx.callee != fq {
-                continue;
-            }
-        }
-        sites.push(json!({
-            "caller": ctx.caller,
-            "callee": ctx.callee,
-            "file": ctx.file,
-            "line": ctx.line,
-            "column": ctx.column,
-            "withScopes": ctx.with_scopes,
-        }));
-    }
+    let sites: Vec<&CallSiteContext> = index
+        .contexts
+        .iter()
+        .filter(|ctx| {
+            !ctx.with_scopes.is_empty()
+                && filter_qname
+                    .as_ref()
+                    .is_none_or(|fq| &ctx.caller == fq || &ctx.callee == fq)
+        })
+        .collect();
 
-    let site_count = sites.len();
     let mut out = Map::new();
-    out.insert("siteCount".to_string(), json!(site_count));
-    let paged = apply_page(&sites, &page, &mut out);
+    out.insert("siteCount".to_string(), json!(sites.len()));
+    let paged: Vec<Value> = sites[page_range(sites.len(), &page, &mut out)]
+        .iter()
+        .map(|ctx| {
+            json!({
+                "caller": ctx.caller,
+                "callee": ctx.callee,
+                "file": ctx.file,
+                "line": ctx.line,
+                "column": ctx.column,
+                "withScopes": ctx.with_scopes,
+            })
+        })
+        .collect();
     out.insert("sites".to_string(), Value::Array(paged));
     out.insert(
         "lockAcquisitions".to_string(),
@@ -1665,30 +1766,32 @@ fn tool_query_guards(args: &Map<String, Value>, index: &ProgramIndex) -> Value {
         None
     };
 
-    let mut sites = Vec::new();
-    for ctx in &index.contexts {
-        if ctx.guards.is_empty() {
-            continue;
-        }
-        if let Some(ref fq) = filter_qname {
-            if &ctx.caller != fq && &ctx.callee != fq {
-                continue;
-            }
-        }
-        sites.push(json!({
-            "caller": ctx.caller,
-            "callee": ctx.callee,
-            "file": ctx.file,
-            "line": ctx.line,
-            "column": ctx.column,
-            "guards": ctx.guards,
-        }));
-    }
+    let sites: Vec<&CallSiteContext> = index
+        .contexts
+        .iter()
+        .filter(|ctx| {
+            !ctx.guards.is_empty()
+                && filter_qname
+                    .as_ref()
+                    .is_none_or(|fq| &ctx.caller == fq || &ctx.callee == fq)
+        })
+        .collect();
 
-    let site_count = sites.len();
     let mut out = Map::new();
-    out.insert("siteCount".to_string(), json!(site_count));
-    let paged = apply_page(&sites, &page, &mut out);
+    out.insert("siteCount".to_string(), json!(sites.len()));
+    let paged: Vec<Value> = sites[page_range(sites.len(), &page, &mut out)]
+        .iter()
+        .map(|ctx| {
+            json!({
+                "caller": ctx.caller,
+                "callee": ctx.callee,
+                "file": ctx.file,
+                "line": ctx.line,
+                "column": ctx.column,
+                "guards": ctx.guards,
+            })
+        })
+        .collect();
     out.insert("sites".to_string(), Value::Array(paged));
     Value::Object(out)
 }
@@ -1698,24 +1801,25 @@ fn tool_list_channels(args: &Map<String, Value>, index: &ProgramIndex) -> Value 
         Ok(p) => p,
         Err(e) => return e,
     };
-    let mut grouped: BTreeMap<String, (String, String, usize, usize)> = BTreeMap::new();
+    let mut grouped: BTreeMap<&str, (&str, &str, usize, usize)> = BTreeMap::new();
     for site in &index.channels {
-        let entry = grouped.entry(site.channel_id.clone()).or_insert_with(|| {
-            (
-                site.channel_type_name.clone(),
-                site.category.clone(),
-                0usize,
-                0usize,
-            )
-        });
+        let entry = grouped.entry(&site.channel_id).or_insert((
+            &site.channel_type_name,
+            &site.category,
+            0,
+            0,
+        ));
         match site.op {
             ChannelOperation::Produce => entry.2 += 1,
             ChannelOperation::Consume => entry.3 += 1,
         }
     }
+    let groups: Vec<_> = grouped.into_iter().collect();
 
-    let items: Vec<Value> = grouped
-        .into_iter()
+    let mut out = Map::new();
+    out.insert("channelCount".to_string(), json!(groups.len()));
+    let paged: Vec<Value> = groups[page_range(groups.len(), &page, &mut out)]
+        .iter()
         .map(|(cid, (ty, cat, prod, cons))| {
             json!({
                 "channelId": cid,
@@ -1726,11 +1830,6 @@ fn tool_list_channels(args: &Map<String, Value>, index: &ProgramIndex) -> Value 
             })
         })
         .collect();
-
-    let count = items.len();
-    let mut out = Map::new();
-    out.insert("channelCount".to_string(), json!(count));
-    let paged = apply_page(&items, &page, &mut out);
     out.insert("channels".to_string(), Value::Array(paged));
     Value::Object(out)
 }
@@ -1801,8 +1900,75 @@ pub fn compute_reachable_entities(
     index: &ProgramIndex,
     extra_entry_points: &[String],
 ) -> BTreeSet<String> {
-    let mut reachable = BTreeSet::new();
-    let mut queue = VecDeque::new();
+    reachable_entity_flags(index, extra_entry_points)
+        .iter()
+        .zip(&index.entities)
+        .filter(|(reachable, _)| **reachable)
+        .map(|(_, ent)| ent.qualified_name.clone())
+        .collect()
+}
+
+/// For each entity of `index`, in order, whether its qualified name is reachable from an entry
+/// point.
+fn reachable_entity_flags(index: &ProgramIndex, extra_entry_points: &[String]) -> Vec<bool> {
+    /// Reachability state over entity slots. A qualified name is tracked through the entity
+    /// `entity_by_qname` maps it to, so entities sharing a name share one slot.
+    struct Reach<'a> {
+        /// `entity_by_qname` rehashed for the traversal's per-edge lookups.
+        slots: HashMap<&'a str, usize>,
+        reached: Vec<bool>,
+        queue: VecDeque<usize>,
+        /// `module -> slot of "<module>.<module>"`, resolved once per module.
+        module_inits: HashMap<&'a str, Option<usize>>,
+        module_init_name: String,
+    }
+
+    impl<'a> Reach<'a> {
+        fn mark(&mut self, slot: usize) {
+            if !self.reached[slot] {
+                self.reached[slot] = true;
+                self.queue.push_back(slot);
+            }
+        }
+
+        fn mark_name(&mut self, qname: &str) {
+            if let Some(&slot) = self.slots.get(qname) {
+                self.mark(slot);
+            }
+        }
+
+        fn mark_module_init(&mut self, module: &'a str) {
+            let slot = match self.module_inits.get(module) {
+                Some(&slot) => slot,
+                None => {
+                    self.module_init_name.clear();
+                    self.module_init_name.push_str(module);
+                    self.module_init_name.push_str(".<module>");
+                    let slot = self.slots.get(self.module_init_name.as_str()).copied();
+                    self.module_inits.insert(module, slot);
+                    slot
+                }
+            };
+            if let Some(slot) = slot {
+                self.mark(slot);
+            }
+        }
+    }
+
+    let entity_count = index.entities.len();
+    let mut reach = Reach {
+        slots: index
+            .entity_by_qname
+            .iter()
+            .map(|(qname, &slot)| (qname.as_str(), slot))
+            .collect(),
+        reached: vec![false; entity_count],
+        queue: VecDeque::new(),
+        module_inits: HashMap::new(),
+        module_init_name: String::new(),
+    };
+    // Callee entities whose module initializer and enclosing class are already marked.
+    let mut callee_expanded = vec![false; entity_count];
 
     for ent in &index.entities {
         if ent.is_entry_point
@@ -1810,67 +1976,60 @@ pub fn compute_reachable_entities(
                 .iter()
                 .any(|ep| ep == &ent.qualified_name || ep == &ent.usr || ep == &ent.name)
         {
-            if reachable.insert(ent.qualified_name.clone()) {
-                queue.push_back(ent.qualified_name.clone());
-            }
-            let mod_init = format!("{}.<module>", ent.module);
-            if index.entity_by_qname.contains_key(&mod_init) && reachable.insert(mod_init.clone()) {
-                queue.push_back(mod_init);
-            }
+            reach.mark_name(&ent.qualified_name);
+            reach.mark_module_init(&ent.module);
         }
     }
 
-    while let Some(cur) = queue.pop_front() {
-        for edge in index.effective_callees(&cur) {
-            if index.entity_by_qname.contains_key(&edge.callee)
-                && reachable.insert(edge.callee.clone())
-            {
-                queue.push_back(edge.callee.clone());
-            }
-            if let Some(&callee_idx) = index.entity_by_qname.get(&edge.callee) {
-                let callee_ent = &index.entities[callee_idx];
-                let mod_init = format!("{}.<module>", callee_ent.module);
-                if index.entity_by_qname.contains_key(&mod_init)
-                    && reachable.insert(mod_init.clone())
-                {
-                    queue.push_back(mod_init);
-                }
+    while let Some(cur) = reach.queue.pop_front() {
+        let ent = &index.entities[cur];
+        for edge in index.effective_callee_edges(&ent.qualified_name) {
+            let Some(&callee) = reach.slots.get(edge.callee) else {
+                continue;
+            };
+            reach.mark(callee);
+            if !callee_expanded[callee] {
+                callee_expanded[callee] = true;
+                let callee_ent = &index.entities[callee];
+                reach.mark_module_init(&callee_ent.module);
                 if let Some(cls) = &callee_ent.enclosing_class {
-                    if index.entity_by_qname.contains_key(cls) && reachable.insert(cls.clone()) {
-                        queue.push_back(cls.clone());
-                    }
+                    reach.mark_name(cls);
                 }
             }
         }
 
-        if let Some(&ent_idx) = index.entity_by_qname.get(&cur) {
-            let ent = &index.entities[ent_idx];
-            if ent.kind == EntityKind::Class {
-                for base in &ent.mro {
-                    if index.entity_by_qname.contains_key(base) && reachable.insert(base.clone()) {
-                        queue.push_back(base.clone());
-                    }
-                }
+        if ent.kind == EntityKind::Class {
+            for base in &ent.mro {
+                reach.mark_name(base);
             }
-            if ent.kind == EntityKind::Module {
-                if let Some(imp_indices) = index.imports_by_importer.get(&ent.module) {
-                    for &i_idx in imp_indices {
-                        let imp = &index.imports[i_idx];
-                        if !imp.is_type_checking {
-                            let target_mod_init = format!("{}.<module>", imp.target_module);
-                            if index.entity_by_qname.contains_key(&target_mod_init)
-                                && reachable.insert(target_mod_init.clone())
-                            {
-                                queue.push_back(target_mod_init);
-                            }
-                        }
+        }
+        if ent.kind == EntityKind::Module {
+            if let Some(imp_indices) = index.imports_by_importer.get(&ent.module) {
+                for &i_idx in imp_indices {
+                    let imp = &index.imports[i_idx];
+                    if !imp.is_type_checking {
+                        reach.mark_module_init(&imp.target_module);
                     }
                 }
             }
         }
     }
 
-    reachable
+    if reach.slots.len() == entity_count {
+        // Every entity is the slot of its own name.
+        return reach.reached;
+    }
+    // Entities sharing a qualified name share the reachability of that name's slot.
+    index
+        .entities
+        .iter()
+        .map(|ent| {
+            reach
+                .slots
+                .get(ent.qualified_name.as_str())
+                .is_some_and(|&slot| reach.reached[slot])
+        })
+        .collect()
 }
 
 fn tool_analyze_dead_code(args: &Map<String, Value>, index: &ProgramIndex) -> Value {
@@ -1888,11 +2047,11 @@ fn tool_analyze_dead_code(args: &Map<String, Value>, index: &ProgramIndex) -> Va
         _ => Vec::new(),
     };
 
-    let reachable = compute_reachable_entities(index, &extra_eps);
-    let mut dead_records = Vec::new();
+    let reachable = reachable_entity_flags(index, &extra_eps);
+    let mut dead: Vec<&EntityNode> = Vec::new();
     let mut alive_count = 0usize;
 
-    for ent in &index.entities {
+    for (ent, &is_reachable) in index.entities.iter().zip(&reachable) {
         if ent.kind == EntityKind::Module
             || ent.kind == EntityKind::Lambda
             || ent.kind == EntityKind::Comprehension
@@ -1900,15 +2059,27 @@ fn tool_analyze_dead_code(args: &Map<String, Value>, index: &ProgramIndex) -> Va
         {
             continue;
         }
-        if reachable.contains(&ent.qualified_name) {
+        if is_reachable {
             alive_count += 1;
         } else {
-            let internal_callers: Vec<String> = index
-                .effective_callers(&ent.qualified_name)
-                .into_iter()
-                .map(|e| e.caller)
+            dead.push(ent);
+        }
+    }
+
+    let dead_count = dead.len();
+    let mut out = Map::new();
+    out.insert("aliveCount".to_string(), json!(alive_count));
+    out.insert("deadCount".to_string(), json!(dead_count));
+    out.insert("totalDead".to_string(), json!(dead_count));
+    let paged: Vec<Value> = dead[page_range(dead_count, &page, &mut out)]
+        .iter()
+        .map(|ent| {
+            let internal_callers: Vec<&str> = index
+                .effective_caller_edges(&ent.qualified_name)
+                .iter()
+                .map(|e| e.edge.caller.as_str())
                 .collect();
-            dead_records.push(json!({
+            json!({
                 "qualifiedName": ent.qualified_name,
                 "usr": ent.usr,
                 "name": ent.name,
@@ -1918,16 +2089,9 @@ fn tool_analyze_dead_code(args: &Map<String, Value>, index: &ProgramIndex) -> Va
                 "line": ent.line,
                 "column": ent.column,
                 "deadSubgraphCallers": internal_callers,
-            }));
-        }
-    }
-
-    let dead_count = dead_records.len();
-    let mut out = Map::new();
-    out.insert("aliveCount".to_string(), json!(alive_count));
-    out.insert("deadCount".to_string(), json!(dead_count));
-    out.insert("totalDead".to_string(), json!(dead_count));
-    let paged = apply_page(&dead_records, &page, &mut out);
+            })
+        })
+        .collect();
     out.insert("dead".to_string(), Value::Array(paged));
     Value::Object(out)
 }
@@ -1982,15 +2146,22 @@ fn tool_search_functions(args: &Map<String, Value>, index: &ProgramIndex) -> Val
         .trim()
         .to_ascii_lowercase();
 
-    let matches: Vec<Value> = index
+    let mut folded = AsciiFold::default();
+    let matches: Vec<&EntityNode> = index
         .entities
         .iter()
         .filter(|e| {
             e.kind != EntityKind::Module
                 && (query.is_empty()
-                    || e.qualified_name.to_ascii_lowercase().contains(&query)
-                    || e.name.to_ascii_lowercase().contains(&query))
+                    || folded.contains(&e.qualified_name, &query)
+                    || folded.contains(&e.name, &query))
         })
+        .collect();
+
+    let mut out = Map::new();
+    out.insert("totalMatches".to_string(), json!(matches.len()));
+    let paged: Vec<Value> = matches[page_range(matches.len(), &page, &mut out)]
+        .iter()
         .map(|e| {
             json!({
                 "qualifiedName": e.qualified_name,
@@ -2004,11 +2175,6 @@ fn tool_search_functions(args: &Map<String, Value>, index: &ProgramIndex) -> Val
             })
         })
         .collect();
-
-    let total_matches = matches.len();
-    let mut out = Map::new();
-    out.insert("totalMatches".to_string(), json!(total_matches));
-    let paged = apply_page(&matches, &page, &mut out);
     out.insert("matches".to_string(), Value::Array(paged));
     Value::Object(out)
 }
@@ -2053,10 +2219,12 @@ fn tool_list_entry_points(args: &Map<String, Value>, index: &ProgramIndex) -> Va
         Ok(p) => p,
         Err(e) => return e,
     };
-    let eps: Vec<Value> = index
-        .entities
+    let eps: Vec<&EntityNode> = index.entities.iter().filter(|e| e.is_entry_point).collect();
+
+    let mut out = Map::new();
+    out.insert("count".to_string(), json!(eps.len()));
+    let paged: Vec<Value> = eps[page_range(eps.len(), &page, &mut out)]
         .iter()
-        .filter(|e| e.is_entry_point)
         .map(|e| {
             json!({
                 "qualifiedName": e.qualified_name,
@@ -2068,11 +2236,6 @@ fn tool_list_entry_points(args: &Map<String, Value>, index: &ProgramIndex) -> Va
             })
         })
         .collect();
-
-    let count = eps.len();
-    let mut out = Map::new();
-    out.insert("count".to_string(), json!(count));
-    let paged = apply_page(&eps, &page, &mut out);
     out.insert("entryPoints".to_string(), Value::Array(paged));
     Value::Object(out)
 }
