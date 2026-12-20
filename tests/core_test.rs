@@ -1177,3 +1177,43 @@ fn test_selective_section_loading_matches_full_load() {
     let _ = std::fs::remove_file(&snap_a);
     let _ = std::fs::remove_file(&snap_b);
 }
+
+#[test]
+fn test_atomic_write_never_opens_a_claimed_temp_name() {
+    let dir = std::env::temp_dir().join(format!("megascope_tmpname_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Another writer already holds the name this write would pick first (same process id, same
+    // content tag): its file is left alone and the write still lands.
+    let dest = dir.join("out.bin");
+    let bytes = b"payload written through write_file_atomically";
+    let claimed = dir.join(format!(
+        ".out.bin.tmp.{}.{:08x}",
+        std::process::id(),
+        xxh3_64(bytes)
+    ));
+    std::fs::write(&claimed, b"another writer's bytes").unwrap();
+    megascope::snapshot::write_file_atomically(&dest, bytes).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+    assert_eq!(std::fs::read(&claimed).unwrap(), b"another writer's bytes");
+    std::fs::remove_file(&claimed).unwrap();
+
+    // A write that cannot be published (the destination is a non-empty directory) reports the
+    // failure and leaves no temporary file behind.
+    let blocked = dir.join("blocked");
+    std::fs::create_dir_all(blocked.join("child")).unwrap();
+    let err = megascope::snapshot::write_file_atomically(&blocked, bytes).unwrap_err();
+    assert!(err.contains("rename"), "unexpected error: {err}");
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp."))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp files left behind: {leftovers:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

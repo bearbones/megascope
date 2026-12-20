@@ -3,10 +3,11 @@ use crate::model::*;
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Cursor, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
 pub const PYRX_MAGIC: &[u8; 8] = b"PYRX\x00\x01\x00\x00";
@@ -404,7 +405,10 @@ pub fn serialize_snapshot(index: &ProgramIndex) -> Result<Vec<u8>, String> {
 pub fn save_snapshot(path: &Path, index: &ProgramIndex) -> Result<(), String> {
     static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
     let tag = SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    write_atomically_with(path, tag, |file, _tmp_path| write_snapshot(index, file))
+    write_atomically_with(path, tag, |file, tmp_path| {
+        write_snapshot(index, file)
+            .map_err(|e| format!("Failed to write temp file '{}': {e}", tmp_path.display()))
+    })
 }
 
 /// Saves a single `ModuleShard` as JSON to `path` atomically.
@@ -442,8 +446,13 @@ pub fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
-/// Creates a temporary file next to `path` (named after the process id and `tag`), lets `fill`
-/// write its contents, then `sync_all`s it and atomically renames it over `path`.
+/// Creates a temporary file next to `path`, lets `fill` write its contents, then `sync_all`s it
+/// and atomically renames it over `path`.
+///
+/// The temporary name starts from the process id and `tag` and is claimed with `create_new`, so
+/// a name another writer holds (a process with the same id in another pid namespace, a second
+/// thread writing the same bytes, a file a killed writer left) is never opened; the next attempt
+/// salts the name with the clock.
 fn write_atomically_with(
     path: &Path,
     tag: u64,
@@ -464,12 +473,38 @@ fn write_atomically_with(
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("index.pyrx");
-    let tmp_name = format!(".{file_name}.tmp.{pid}.{tag:08x}");
-    let tmp_path = path.with_file_name(tmp_name);
+    const MAX_NAME_ATTEMPTS: u32 = 64;
+    let mut salt = tag;
+    let mut attempt = 0;
+    let (mut f, tmp_path) = loop {
+        let tmp_path = path.with_file_name(format!(".{file_name}.tmp.{pid}.{salt:08x}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(f) => break (f, tmp_path),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempt < MAX_NAME_ATTEMPTS => {
+                attempt += 1;
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map_or(0, |d| d.as_nanos() as u64);
+                let mut seed = [0u8; 20];
+                seed[..8].copy_from_slice(&salt.to_le_bytes());
+                seed[8..16].copy_from_slice(&nanos.to_le_bytes());
+                seed[16..].copy_from_slice(&attempt.to_le_bytes());
+                salt = xxh3_64(&seed);
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Failed to create temp file '{}': {e}",
+                    tmp_path.display()
+                ));
+            }
+        }
+    };
 
     let write_res = (|| -> Result<(), String> {
-        let mut f = File::create(&tmp_path)
-            .map_err(|e| format!("Failed to create temp file '{}': {e}", tmp_path.display()))?;
         fill(&mut f, &tmp_path)?;
         f.sync_all()
             .map_err(|e| format!("Failed to fsync temp file '{}': {e}", tmp_path.display()))?;
