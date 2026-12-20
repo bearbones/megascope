@@ -1,6 +1,6 @@
 use crate::model::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use xxhash_rust::xxh3::xxh3_64;
 
 /// Optional hook for language-specific post-linking enrichment on top of `ProgramIndex`.
@@ -133,7 +133,7 @@ impl ProgramIndex {
         };
 
         // Build global alias map from module import bindings (`module.alias -> target`)
-        let mut global_aliases: BTreeMap<String, String> = BTreeMap::new();
+        let mut global_aliases: HashMap<String, String> = HashMap::new();
         for shard in &deduped_shards {
             for (local_alias, (target_mod, sym_opt)) in &shard.import_bindings {
                 let key = format!("{}.{local_alias}", shard.module_name);
@@ -146,53 +146,66 @@ impl ProgramIndex {
             }
         }
 
-        // Collect all entities
-        let mut entities: Vec<EntityNode> = Vec::new();
-        for shard in &deduped_shards {
-            for mut ent in shard.entities.clone() {
-                let colon_form = format!("{}:{}", ent.module, ent.name);
-                if configured_entry_points
-                    .iter()
-                    .any(|ep| ep == &ent.qualified_name || ep == &colon_form || ep == &ent.usr)
-                    && !ent.is_entry_point
-                {
-                    ent.is_entry_point = true;
-                    ent.entry_point_kind = Some("configured".to_string());
-                }
-                entities.push(ent);
-            }
-        }
-
-        entities.sort_by(|a, b| {
+        // Collect all entities. The shards are retained, so their entities are ordered and
+        // deduplicated by reference and only the survivors are cloned into the linked index.
+        let mut shard_entities: Vec<&EntityNode> = deduped_shards
+            .iter()
+            .flat_map(|shard| &shard.entities)
+            .collect();
+        shard_entities.sort_by(|a, b| {
             a.qualified_name
                 .cmp(&b.qualified_name)
                 .then_with(|| a.usr.cmp(&b.usr))
         });
-        entities.dedup_by(|a, b| a.qualified_name == b.qualified_name && a.usr == b.usr);
+        shard_entities.dedup_by(|a, b| a.qualified_name == b.qualified_name && a.usr == b.usr);
 
-        let known_entities: BTreeSet<String> =
-            entities.iter().map(|e| e.qualified_name.clone()).collect();
-        let usr_to_qname: BTreeMap<String, String> = entities
+        let mut entities: Vec<EntityNode> = Vec::with_capacity(shard_entities.len());
+        let mut colon_form = String::new();
+        for &shard_ent in &shard_entities {
+            let mut ent = shard_ent.clone();
+            if !configured_entry_points.is_empty() && !ent.is_entry_point {
+                colon_form.clear();
+                colon_form.push_str(&ent.module);
+                colon_form.push(':');
+                colon_form.push_str(&ent.name);
+                if configured_entry_points
+                    .iter()
+                    .any(|ep| ep == &ent.qualified_name || ep == &colon_form || ep == &ent.usr)
+                {
+                    ent.is_entry_point = true;
+                    ent.entry_point_kind = Some("configured".to_string());
+                }
+            }
+            entities.push(ent);
+        }
+
+        // Symbol tables borrow names from the retained shards, which stay untouched while the
+        // linked entities are rewritten below.
+        let known_entities: HashSet<&str> = shard_entities
             .iter()
-            .map(|e| (e.usr.clone(), e.qualified_name.clone()))
+            .map(|e| e.qualified_name.as_str())
             .collect();
-        let known_modules: BTreeSet<String> = deduped_shards
+        let usr_to_qname: HashMap<&str, &str> = shard_entities
             .iter()
-            .map(|s| s.module_name.clone())
+            .map(|e| (e.usr.as_str(), e.qualified_name.as_str()))
+            .collect();
+        let known_modules: HashSet<&str> = deduped_shards
+            .iter()
+            .map(|s| s.module_name.as_str())
             .collect();
 
         // Helper to resolve an alias chain or USR across modules
         let resolve_symbol = |sym: &str| -> String {
             if let Some(qn) = usr_to_qname.get(sym) {
-                return qn.clone();
+                return (*qn).to_string();
             }
             let mut cur = sym.to_string();
             for _ in 0..8 {
-                if known_entities.contains(&cur) {
+                if known_entities.contains(cur.as_str()) {
                     return cur;
                 }
-                if let Some(qn) = usr_to_qname.get(&cur) {
-                    return qn.clone();
+                if let Some(qn) = usr_to_qname.get(cur.as_str()) {
+                    return (*qn).to_string();
                 }
                 if let Some(next) = global_aliases.get(&cur) {
                     if next != &cur {
@@ -255,17 +268,13 @@ impl ProgramIndex {
         }
 
         // Map `(class_qname, method_name) -> method_qname`
-        let mut class_methods: BTreeMap<(String, String), String> = BTreeMap::new();
-        let mut methods_by_class: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for ent in &entities {
+        let mut class_methods: HashMap<(&str, &str), &str> = HashMap::new();
+        let mut methods_by_class: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for &ent in &shard_entities {
             if matches!(ent.kind, EntityKind::Method | EntityKind::AsyncMethod) {
                 if let Some(cls) = &ent.enclosing_class {
-                    class_methods
-                        .insert((cls.clone(), ent.name.clone()), ent.qualified_name.clone());
-                    methods_by_class
-                        .entry(cls.clone())
-                        .or_default()
-                        .insert(ent.name.clone());
+                    class_methods.insert((cls, &ent.name), &ent.qualified_name);
+                    methods_by_class.entry(cls).or_default().insert(&ent.name);
                 }
             }
         }
@@ -273,23 +282,26 @@ impl ProgramIndex {
         // Structural Protocol matching: if class P is a Protocol with methods {m1, m2},
         // any class C implementing {m1, m2} is recorded as a structural subtype of P
         for proto_cls in &class_is_protocol {
-            if let Some(proto_methods) = methods_by_class.get(proto_cls) {
-                let required: Vec<&String> = proto_methods
+            if let Some(proto_methods) = methods_by_class.get(proto_cls.as_str()) {
+                let required: Vec<&str> = proto_methods
                     .iter()
+                    .copied()
                     .filter(|m| !m.starts_with("__"))
                     .collect();
                 if !required.is_empty() {
-                    for (cand_cls, cand_methods) in &methods_by_class {
-                        if cand_cls == proto_cls {
-                            continue;
+                    let mut structural: Vec<&str> = Vec::new();
+                    for (&cand_cls, cand_methods) in &methods_by_class {
+                        if cand_cls != proto_cls
+                            && required.iter().all(|req| cand_methods.contains(req))
+                        {
+                            structural.push(cand_cls);
                         }
-                        if required.iter().all(|req| cand_methods.contains(*req)) {
-                            let subs = subclasses.entry(proto_cls.clone()).or_default();
-                            if !subs.contains(cand_cls) {
-                                subs.push(cand_cls.clone());
-                                subs.sort();
-                            }
-                        }
+                    }
+                    if !structural.is_empty() {
+                        let subs = subclasses.entry(proto_cls.clone()).or_default();
+                        subs.extend(structural.into_iter().map(str::to_string));
+                        subs.sort();
+                        subs.dedup();
                     }
                 }
             }
@@ -298,26 +310,29 @@ impl ProgramIndex {
         // Build `method_overrides`: `base_method_qname -> Vec<derived_method_qname>`
         let mut method_overrides: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (base_cls, derived_list) in &subclasses {
-            if let Some(base_mnames) = methods_by_class.get(base_cls) {
-                for mname in base_mnames {
+            if let Some(base_mnames) = methods_by_class.get(base_cls.as_str()) {
+                for &mname in base_mnames {
                     if mname == "__init__" || mname == "__new__" {
                         continue;
                     }
-                    let Some(base_mqname) = class_methods.get(&(base_cls.clone(), mname.clone()))
-                    else {
+                    let Some(&base_mqname) = class_methods.get(&(base_cls.as_str(), mname)) else {
                         continue;
                     };
+                    let mut derived_methods: Vec<&str> = Vec::new();
                     for derived_cls in derived_list {
-                        if let Some(derived_mqname) =
-                            class_methods.get(&(derived_cls.clone(), mname.clone()))
+                        if let Some(&derived_mqname) =
+                            class_methods.get(&(derived_cls.as_str(), mname))
                         {
                             if derived_mqname != base_mqname {
-                                method_overrides
-                                    .entry(base_mqname.clone())
-                                    .or_default()
-                                    .push(derived_mqname.clone());
+                                derived_methods.push(derived_mqname);
                             }
                         }
+                    }
+                    if !derived_methods.is_empty() {
+                        method_overrides
+                            .entry(base_mqname.to_string())
+                            .or_default()
+                            .extend(derived_methods.into_iter().map(str::to_string));
                     }
                 }
             }
@@ -341,23 +356,78 @@ impl ProgramIndex {
             list.dedup();
         }
 
-        let entity_file_map: BTreeMap<String, String> = entities
-            .iter()
-            .map(|e| (e.qualified_name.clone(), e.file.clone()))
-            .collect();
+        // `--collapse-paths` drops edges whose call site and callee definition are both collapsed.
+        let entity_file_map: HashMap<&str, &str> = if collapse_paths.is_empty() {
+            HashMap::new()
+        } else {
+            shard_entities
+                .iter()
+                .map(|e| (e.qualified_name.as_str(), e.file.as_str()))
+                .collect()
+        };
 
         // Resolve call edges and control-flow contexts across modules
-        let mut combined_calls: Vec<(CallEdge, CallSiteContext)> = Vec::new();
+        let raw_call_count: usize = deduped_shards.iter().map(|s| s.raw_calls.len()).sum();
+        let mut combined_calls: Vec<(CallEdge, CallSiteContext)> =
+            Vec::with_capacity(raw_call_count);
         for shard in &deduped_shards {
             for edge in &shard.raw_calls {
-                let mut ctx = shard
-                    .raw_contexts
-                    .get(edge.context_id as usize)
-                    .cloned()
-                    .unwrap_or_else(|| CallSiteContext {
+                // Resolve `super(ClassName).method`
+                let target = if let Some(rest) = edge.callee.strip_prefix("super(") {
+                    if let Some((cls_name, method_name)) = rest.split_once(").") {
+                        resolve_super_method(cls_name, method_name, &class_mros, &class_methods)
+                            .unwrap_or_else(|| format!("{cls_name}.{method_name}"))
+                    } else {
+                        resolve_symbol(&edge.callee)
+                    }
+                } else {
+                    let sym = resolve_symbol(&edge.callee);
+                    let inherited = if known_entities.contains(sym.as_str()) {
+                        None
+                    } else {
+                        // An unknown `Class.method` resolves to the first definition along the MRO.
+                        sym.rsplit_once('.').and_then(|(cls_part, method_part)| {
+                            class_mros.get(cls_part)?.iter().find_map(|anc| {
+                                class_methods.get(&(anc.as_str(), method_part)).copied()
+                            })
+                        })
+                    };
+                    match inherited {
+                        Some(method_qname) => method_qname.to_string(),
+                        None => sym,
+                    }
+                };
+                let caller = resolve_symbol(&edge.caller);
+
+                // Check edge collapse (`--collapse-paths`)
+                if !collapse_paths.is_empty() {
+                    let caller_collapsed = matches_collapse_path(&edge.file, &collapse_paths);
+                    let callee_collapsed = entity_file_map
+                        .get(target.as_str())
+                        .is_some_and(|f| matches_collapse_path(f, &collapse_paths));
+                    if caller_collapsed && callee_collapsed {
+                        continue;
+                    }
+                }
+
+                let ctx = match shard.raw_contexts.get(edge.context_id as usize) {
+                    Some(raw) => CallSiteContext {
+                        context_id: raw.context_id,
+                        caller: caller.clone(),
+                        callee: target.clone(),
+                        file: raw.file.clone(),
+                        line: raw.line,
+                        column: raw.column,
+                        execution_context: raw.execution_context,
+                        is_awaited: raw.is_awaited,
+                        try_scopes: raw.try_scopes.clone(),
+                        with_scopes: raw.with_scopes.clone(),
+                        guards: raw.guards.clone(),
+                    },
+                    None => CallSiteContext {
                         context_id: 0,
-                        caller: edge.caller.clone(),
-                        callee: edge.callee.clone(),
+                        caller: caller.clone(),
+                        callee: target.clone(),
                         file: edge.file.clone(),
                         line: edge.line,
                         column: edge.column,
@@ -366,77 +436,45 @@ impl ProgramIndex {
                         try_scopes: Vec::new(),
                         with_scopes: Vec::new(),
                         guards: Vec::new(),
-                    });
-                let mut resolved_edge = edge.clone();
-
-                // Resolve `super(ClassName).method`
-                let target = if let Some(rest) = resolved_edge.callee.strip_prefix("super(") {
-                    if let Some((cls_name, method_name)) = rest.split_once(").") {
-                        resolve_super_method(cls_name, method_name, &class_mros, &class_methods)
-                            .unwrap_or_else(|| format!("{cls_name}.{method_name}"))
-                    } else {
-                        resolve_symbol(&resolved_edge.callee)
-                    }
-                } else {
-                    let sym = resolve_symbol(&resolved_edge.callee);
-                    if !known_entities.contains(&sym) {
-                        if let Some((cls_part, method_part)) = sym.rsplit_once('.') {
-                            if let Some(mro) = class_mros.get(cls_part) {
-                                let mut found_inherited = None;
-                                for anc in mro {
-                                    if let Some(mq) =
-                                        class_methods.get(&(anc.clone(), method_part.to_string()))
-                                    {
-                                        found_inherited = Some(mq.clone());
-                                        break;
-                                    }
-                                }
-                                found_inherited.unwrap_or(sym)
-                            } else {
-                                sym
-                            }
-                        } else {
-                            sym
-                        }
-                    } else {
-                        sym
-                    }
+                    },
+                };
+                let resolved_edge = CallEdge {
+                    caller,
+                    callee: target,
+                    callee_raw: edge.callee_raw.clone(),
+                    module: edge.module.clone(),
+                    file: edge.file.clone(),
+                    line: edge.line,
+                    column: edge.column,
+                    byte_start: edge.byte_start,
+                    byte_end: edge.byte_end,
+                    kind: edge.kind,
+                    confidence: edge.confidence,
+                    execution_context: edge.execution_context,
+                    is_awaited: edge.is_awaited,
+                    arg_constants: edge.arg_constants.clone(),
+                    passed_dict_keys: edge.passed_dict_keys.clone(),
+                    context_id: edge.context_id,
                 };
 
-                resolved_edge.caller = resolve_symbol(&resolved_edge.caller);
-                resolved_edge.callee = target.clone();
-                ctx.caller = resolved_edge.caller.clone();
-                ctx.callee = target.clone();
-
-                // Check edge collapse (`--collapse-paths`)
-                if !collapse_paths.is_empty() {
-                    let caller_collapsed =
-                        matches_collapse_path(&resolved_edge.file, &collapse_paths);
-                    let callee_collapsed = entity_file_map
-                        .get(&resolved_edge.callee)
-                        .is_some_and(|f| matches_collapse_path(f, &collapse_paths));
-                    if caller_collapsed && callee_collapsed {
-                        continue;
-                    }
-                }
-
-                combined_calls.push((resolved_edge.clone(), ctx.clone()));
-
-                // If `target` is a class with an `__init__` method, also add a constructor -> `__init__` call edge
-                if class_bases.contains_key(&target) {
-                    if let Some(init_qname) =
-                        class_methods.get(&(target.clone(), "__init__".to_string()))
-                    {
-                        let mut init_edge = resolved_edge;
-                        init_edge.caller = target.clone();
-                        init_edge.callee = init_qname.clone();
+                // If the target is a class with an `__init__` method, also add a constructor -> `__init__` call edge
+                let target = resolved_edge.callee.as_str();
+                let init_call = if class_bases.contains_key(target) {
+                    class_methods.get(&(target, "__init__")).map(|&init_qname| {
+                        let mut init_edge = resolved_edge.clone();
+                        init_edge.caller = target.to_string();
+                        init_edge.callee = init_qname.to_string();
                         init_edge.kind = CallEdgeKind::Constructor;
-                        let mut init_ctx = ctx;
-                        init_ctx.caller = target;
-                        init_ctx.callee = init_qname.clone();
-                        combined_calls.push((init_edge, init_ctx));
-                    }
-                }
+                        let mut init_ctx = ctx.clone();
+                        init_ctx.caller = target.to_string();
+                        init_ctx.callee = init_qname.to_string();
+                        (init_edge, init_ctx)
+                    })
+                } else {
+                    None
+                };
+                combined_calls.push((resolved_edge, ctx));
+                combined_calls.extend(init_call);
             }
         }
 
@@ -449,8 +487,9 @@ impl ProgramIndex {
             }
         }
 
-        // Sort and deduplicate call edges deterministically
-        combined_calls.sort_by(|(a, _), (b, _)| {
+        // Sort and deduplicate call edges deterministically. The records are ordered through an
+        // index permutation and then moved once, rather than shuffled during the sort.
+        let call_site_order = |a: &CallEdge, b: &CallEdge| {
             a.file
                 .cmp(&b.file)
                 .then_with(|| a.line.cmp(&b.line))
@@ -458,25 +497,32 @@ impl ProgramIndex {
                 .then_with(|| a.caller.cmp(&b.caller))
                 .then_with(|| a.callee.cmp(&b.callee))
                 .then_with(|| a.kind.cmp(&b.kind))
+        };
+        let mut order: Vec<u32> = (0..combined_calls.len() as u32).collect();
+        order.sort_by(|&a, &b| {
+            call_site_order(&combined_calls[a as usize].0, &combined_calls[b as usize].0)
         });
-        combined_calls.dedup_by(|(a, _), (b, _)| {
-            a.file == b.file
-                && a.line == b.line
-                && a.column == b.column
-                && a.caller == b.caller
-                && a.callee == b.callee
-                && a.kind == b.kind
+        order.dedup_by(|a, b| {
+            call_site_order(
+                &combined_calls[*a as usize].0,
+                &combined_calls[*b as usize].0,
+            ) == std::cmp::Ordering::Equal
         });
 
-        let mut calls = Vec::with_capacity(combined_calls.len());
-        let mut contexts = Vec::with_capacity(combined_calls.len());
-        for (idx, (mut edge, mut ctx)) in combined_calls.into_iter().enumerate() {
-            let cid = idx as u32;
-            edge.context_id = cid;
-            ctx.context_id = cid;
-            calls.push(edge);
-            contexts.push(ctx);
+        let mut combined_calls: Vec<Option<(CallEdge, CallSiteContext)>> =
+            combined_calls.into_iter().map(Some).collect();
+        let mut calls = Vec::with_capacity(order.len());
+        let mut contexts = Vec::with_capacity(order.len());
+        for (idx, &slot) in order.iter().enumerate() {
+            if let Some((mut edge, mut ctx)) = combined_calls[slot as usize].take() {
+                let cid = idx as u32;
+                edge.context_id = cid;
+                ctx.context_id = cid;
+                calls.push(edge);
+                contexts.push(ctx);
+            }
         }
+        drop(combined_calls);
         for shard in &deduped_shards {
             for ctx in &shard.raw_contexts {
                 if ctx.callee == "<with>" {
@@ -489,17 +535,20 @@ impl ProgramIndex {
         }
 
         // Collect and normalize imports
-        let mut imports = Vec::new();
+        let mut imports = Vec::with_capacity(deduped_shards.iter().map(|s| s.imports.len()).sum());
+        let mut candidate_mod = String::new();
         for shard in &deduped_shards {
-            for mut imp in shard.imports.clone() {
+            for shard_imp in &shard.imports {
+                let mut imp = shard_imp.clone();
                 if let Some(sym) = &imp.imported_symbol {
-                    let candidate_mod = if imp.target_module.is_empty() {
-                        sym.clone()
-                    } else {
-                        format!("{}.{sym}", imp.target_module)
-                    };
-                    if known_modules.contains(&candidate_mod) {
-                        imp.target_module = candidate_mod;
+                    candidate_mod.clear();
+                    if !imp.target_module.is_empty() {
+                        candidate_mod.push_str(&imp.target_module);
+                        candidate_mod.push('.');
+                    }
+                    candidate_mod.push_str(sym);
+                    if known_modules.contains(candidate_mod.as_str()) {
+                        imp.target_module = candidate_mod.clone();
                         imp.imported_symbol = None;
                     }
                 }
@@ -795,12 +844,12 @@ fn resolve_super_method(
     cls_name: &str,
     method_name: &str,
     class_mros: &BTreeMap<String, Vec<String>>,
-    class_methods: &BTreeMap<(String, String), String>,
+    class_methods: &HashMap<(&str, &str), &str>,
 ) -> Option<String> {
     let mro = class_mros.get(cls_name)?;
     for ancestor in mro.iter().skip(1) {
-        if let Some(mq) = class_methods.get(&(ancestor.clone(), method_name.to_string())) {
-            return Some(mq.clone());
+        if let Some(mq) = class_methods.get(&(ancestor.as_str(), method_name)) {
+            return Some((*mq).to_string());
         }
     }
     None
