@@ -1,17 +1,22 @@
 use megascope::diff::compute_semantic_diff;
 use megascope::graph::ProgramIndex;
 use megascope::model::{ExitCode, IndexFreshness, IndexScope, ResultStatus};
-use megascope::query::{REGISTERED_TOOLS, execute_tool, find_tool_descriptor, format_tool_output};
+use megascope::query::{
+    REGISTERED_TOOLS, execute_tool, find_tool_descriptor, format_tool_output, tool_sections,
+};
 use megascope::snapshot::{
-    load_shards_json_file, load_snapshot, load_snapshot_info, merge_snapshots, resolve_index_path,
-    save_snapshot,
+    SectionSelection, load_shards_json_file, load_snapshot_info, load_snapshot_sections,
+    merge_snapshots, resolve_index_path, save_snapshot,
 };
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::io::{self, BufRead};
+use std::mem::ManuallyDrop;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+// The process exits as soon as a command returns, so commands hold a loaded `ProgramIndex` in
+// `ManuallyDrop` and leave its memory to the operating system instead of freeing it node by node.
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = run_cli(&args);
@@ -183,7 +188,12 @@ fn run_ingest(args: &[String]) -> ExitCode {
             }
         }
     }
-    let index = ProgramIndex::from_shards(all_shards, project_root, entry_points, collapse_paths);
+    let index = ManuallyDrop::new(ProgramIndex::from_shards(
+        all_shards,
+        project_root,
+        entry_points,
+        collapse_paths,
+    ));
     if let Err(e) = save_snapshot(&out, &index) {
         eprintln!("Error saving snapshot: {e}");
         return ExitCode::IndexError;
@@ -269,7 +279,7 @@ fn run_merge(args: &[String]) -> ExitCode {
         return ExitCode::UsageError;
     }
 
-    match merge_snapshots(&inputs, project_root, &extra_eps) {
+    match merge_snapshots(&inputs, project_root, &extra_eps).map(ManuallyDrop::new) {
         Ok(merged) => match save_snapshot(&out_path, &merged) {
             Ok(()) => ExitCode::Success,
             Err(e) => {
@@ -360,8 +370,9 @@ fn run_dump(args: &[String]) -> ExitCode {
     }
 
     let resolved = resolve_index_path(index_path.as_deref(), None);
-    match load_snapshot(&resolved) {
+    match load_snapshot_sections(&resolved, SectionSelection::for_dump(&section)) {
         Ok(index) => {
+            let index = ManuallyDrop::new(index);
             let scope = IndexScope::from_meta(&index.meta, IndexFreshness::Unchecked);
             let payload = match section.as_str() {
                 "meta" => json!({ "status": "ok", "indexScope": scope, "meta": index.meta }),
@@ -445,15 +456,15 @@ fn run_diff(args: &[String]) -> ExitCode {
         eprintln!("Error: megascope diff requires --before <A.pyrx> and --after <B.pyrx>");
         return ExitCode::UsageError;
     };
-    let before = match load_snapshot(&bp) {
-        Ok(idx) => idx,
+    let before = match load_snapshot_sections(&bp, SectionSelection::GRAPH) {
+        Ok(idx) => ManuallyDrop::new(idx),
         Err(e) => {
             eprintln!("Error loading --before snapshot: {e}");
             return ExitCode::IndexError;
         }
     };
-    let after = match load_snapshot(&ap) {
-        Ok(idx) => idx,
+    let after = match load_snapshot_sections(&ap, SectionSelection::GRAPH) {
+        Ok(idx) => ManuallyDrop::new(idx),
         Err(e) => {
             eprintln!("Error loading --after snapshot: {e}");
             return ExitCode::IndexError;
@@ -488,8 +499,8 @@ fn run_batch(args: &[String]) -> ExitCode {
     }
 
     let resolved = resolve_index_path(index_path.as_deref(), None);
-    let index = match load_snapshot(&resolved) {
-        Ok(idx) => idx,
+    let index = match load_snapshot_sections(&resolved, SectionSelection::QUERY) {
+        Ok(idx) => ManuallyDrop::new(idx),
         Err(e) => {
             let err_line = json!({
                 "status": "unavailable",
@@ -644,8 +655,8 @@ fn run_query_tool(verb: &str, args: &[String]) -> ExitCode {
     }
 
     let resolved = resolve_index_path(index_path.as_deref(), None);
-    let index = match load_snapshot(&resolved) {
-        Ok(idx) => idx,
+    let index = match load_snapshot_sections(&resolved, tool_sections(verb)) {
+        Ok(idx) => ManuallyDrop::new(idx),
         Err(e) => {
             let payload = json!({
                 "status": "unavailable",

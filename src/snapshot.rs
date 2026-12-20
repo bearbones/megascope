@@ -63,7 +63,109 @@ pub struct SectionEntry {
     pub checksum: u64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+/// Selects which payload sections a snapshot load decodes into the returned `ProgramIndex`.
+///
+/// Every section's checksum is verified regardless of the selection; a section that is not
+/// selected is left empty in the index instead of being parsed.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct SectionSelection {
+    /// Entities, call and import edges, schemas, class hierarchy and the other linked tables.
+    pub graph: bool,
+    /// Call-site contexts (`ProgramIndex::contexts`).
+    pub control_flow: bool,
+    /// Retained module shards (`ProgramIndex::shards`), the input of `merge_snapshots`.
+    pub shards: bool,
+}
+
+impl SectionSelection {
+    /// Every section: the complete `ProgramIndex`.
+    pub const ALL: Self = Self {
+        graph: true,
+        control_flow: true,
+        shards: true,
+    };
+    /// Snapshot metadata only.
+    pub const META: Self = Self {
+        graph: false,
+        control_flow: false,
+        shards: false,
+    };
+    /// The linked graph without call-site contexts.
+    pub const GRAPH: Self = Self {
+        graph: true,
+        control_flow: false,
+        shards: false,
+    };
+    /// Call-site contexts without the linked graph.
+    pub const CONTROL_FLOW: Self = Self {
+        graph: false,
+        control_flow: true,
+        shards: false,
+    };
+    /// The linked graph and its call-site contexts: everything a query tool can read.
+    pub const QUERY: Self = Self {
+        graph: true,
+        control_flow: true,
+        shards: false,
+    };
+    /// The retained module shards only.
+    pub const SHARDS: Self = Self {
+        graph: false,
+        control_flow: false,
+        shards: true,
+    };
+
+    /// Sections read by `dump --section <section>`.
+    pub fn for_dump(section: &str) -> Self {
+        match section {
+            "meta" => Self::META,
+            "entities" | "calls" | "graph" | "imports" | "channels" => Self::GRAPH,
+            "control-flow" | "control_flow" => Self::CONTROL_FLOW,
+            _ => Self::QUERY,
+        }
+    }
+}
+
+/// Accepts a JSON array of strings without materializing it.
+struct StringArrayShape;
+
+impl<'de> Deserialize<'de> for StringArrayShape {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ElementShape;
+        impl<'de> Deserialize<'de> for ElementShape {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                struct ElementVisitor;
+                impl serde::de::Visitor<'_> for ElementVisitor {
+                    type Value = ElementShape;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str("a string")
+                    }
+                    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<ElementShape, E> {
+                        Ok(ElementShape)
+                    }
+                }
+                deserializer.deserialize_str(ElementVisitor)
+            }
+        }
+        struct ArrayVisitor;
+        impl<'de> serde::de::Visitor<'de> for ArrayVisitor {
+            type Value = StringArrayShape;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a sequence")
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<StringArrayShape, A::Error> {
+                while seq.next_element::<ElementShape>()?.is_some() {}
+                Ok(StringArrayShape)
+            }
+        }
+        deserializer.deserialize_seq(ArrayVisitor)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 struct GraphSectionPayload {
     entities: Vec<EntityNode>,
     calls: Vec<CallEdge>,
@@ -446,6 +548,15 @@ pub fn load_snapshot_info(path: &Path) -> Result<(HeaderSummary, SnapshotMeta), 
 
 /// Memory-maps `path`, verifies section checksums, and decodes the full `ProgramIndex`.
 pub fn load_snapshot(path: &Path) -> Result<ProgramIndex, String> {
+    load_snapshot_sections(path, SectionSelection::ALL)
+}
+
+/// Memory-maps `path`, verifies every section checksum, and decodes the `sections` selection
+/// into a `ProgramIndex` whose remaining payload fields are empty.
+pub fn load_snapshot_sections(
+    path: &Path,
+    sections: SectionSelection,
+) -> Result<ProgramIndex, String> {
     let file = File::open(path)
         .map_err(|e| format!("Failed to open snapshot '{}': {e}", path.display()))?;
     if file.metadata().map(|m| m.len()).unwrap_or(0) == 0 {
@@ -457,10 +568,29 @@ pub fn load_snapshot(path: &Path) -> Result<ProgramIndex, String> {
     // SAFETY: Read-only memory map over a snapshot file.
     let mmap = unsafe { Mmap::map(&file) }
         .map_err(|e| format!("Failed to mmap snapshot '{}': {e}", path.display()))?;
-    deserialize_snapshot(&mmap)
+    deserialize_snapshot_sections(&mmap, sections)
+}
+
+/// Decodes a JSON section payload. The payload is validated as UTF-8 in one pass so the parser
+/// does not re-validate every string it reads.
+fn decode_json_section<'a, T: Deserialize<'a>>(slice: &'a [u8]) -> Result<T, String> {
+    let text = std::str::from_utf8(slice).map_err(|e| e.to_string())?;
+    serde_json::from_str(text).map_err(|e| e.to_string())
 }
 
 pub fn deserialize_snapshot(buf: &[u8]) -> Result<ProgramIndex, String> {
+    deserialize_snapshot_sections(buf, SectionSelection::ALL)
+}
+
+/// Decodes the `sections` selection of a snapshot held in `buf`.
+///
+/// The header, the section directory and every section checksum are validated exactly as for a
+/// full decode, and the graph and control-flow sections must be present even when they are not
+/// selected.
+pub fn deserialize_snapshot_sections(
+    buf: &[u8],
+    sections: SectionSelection,
+) -> Result<ProgramIndex, String> {
     let (_summary, entries) = parse_header_and_sections(buf)?;
     let mut meta_opt: Option<SnapshotMeta> = None;
     let mut graph_opt: Option<GraphSectionPayload> = None;
@@ -477,26 +607,32 @@ pub fn deserialize_snapshot(buf: &[u8]) -> Result<ProgramIndex, String> {
                 );
             }
             SectionKind::Strings => {
-                let _strings: Vec<String> = serde_json::from_slice(slice)
+                let _: StringArrayShape = serde_json::from_slice(slice)
                     .map_err(|e| format!("Failed to decode strings section: {e}"))?;
             }
             SectionKind::Graph => {
-                graph_opt = Some(
-                    serde_json::from_slice(slice)
-                        .map_err(|e| format!("Failed to decode graph section: {e}"))?,
-                );
+                graph_opt = Some(if sections.graph {
+                    decode_json_section(slice)
+                        .map_err(|e| format!("Failed to decode graph section: {e}"))?
+                } else {
+                    GraphSectionPayload::default()
+                });
             }
             SectionKind::ControlFlow => {
-                cf_opt = Some(
-                    serde_json::from_slice(slice)
-                        .map_err(|e| format!("Failed to decode control_flow section: {e}"))?,
-                );
+                cf_opt = Some(if sections.control_flow {
+                    decode_json_section(slice)
+                        .map_err(|e| format!("Failed to decode control_flow section: {e}"))?
+                } else {
+                    Vec::new()
+                });
             }
             SectionKind::Shards => {
-                shards_opt = Some(
-                    serde_json::from_slice(slice)
-                        .map_err(|e| format!("Failed to decode shards section: {e}"))?,
-                );
+                if sections.shards {
+                    shards_opt = Some(
+                        decode_json_section(slice)
+                            .map_err(|e| format!("Failed to decode shards section: {e}"))?,
+                    );
+                }
             }
         }
     }
@@ -556,7 +692,7 @@ pub fn merge_snapshots(
             all_shards.extend(shards);
             continue;
         }
-        let snap = load_snapshot(p)?;
+        let snap = load_snapshot_sections(p, SectionSelection::SHARDS)?;
         if project_root.is_empty() && !snap.meta.project_root.is_empty() {
             project_root = snap.meta.project_root.clone();
         }

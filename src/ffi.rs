@@ -1,9 +1,10 @@
 use crate::diff::compute_semantic_diff;
 use crate::graph::ProgramIndex;
 use crate::model::{ExitCode, IndexFreshness, IndexScope};
-use crate::query::{REGISTERED_TOOLS, execute_tool, format_tool_output};
+use crate::query::{REGISTERED_TOOLS, execute_tool, format_tool_output, tool_sections};
 use crate::snapshot::{
-    load_snapshot, load_snapshot_info, merge_snapshots, parse_shards_json_str, save_snapshot,
+    SectionSelection, load_snapshot_info, load_snapshot_sections, merge_snapshots,
+    parse_shards_json_str, save_snapshot,
 };
 use serde_json::{Map, Value, json};
 use std::ffi::{CStr, CString};
@@ -356,20 +357,22 @@ pub extern "C" fn megascope_run_verb_json(
                 set_out_cstr(error_out, "diff requires 'after' snapshot path".to_string());
                 return ExitCode::UsageError.code();
             };
-            let before_idx = match load_snapshot(Path::new(before_p)) {
-                Ok(i) => i,
-                Err(e) => {
-                    set_out_cstr(error_out, e);
-                    return ExitCode::IndexError.code();
-                }
-            };
-            let after_idx = match load_snapshot(Path::new(after_p)) {
-                Ok(i) => i,
-                Err(e) => {
-                    set_out_cstr(error_out, e);
-                    return ExitCode::IndexError.code();
-                }
-            };
+            let before_idx =
+                match load_snapshot_sections(Path::new(before_p), SectionSelection::GRAPH) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        set_out_cstr(error_out, e);
+                        return ExitCode::IndexError.code();
+                    }
+                };
+            let after_idx =
+                match load_snapshot_sections(Path::new(after_p), SectionSelection::GRAPH) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        set_out_cstr(error_out, e);
+                        return ExitCode::IndexError.code();
+                    }
+                };
             let with_impact = args_map
                 .get("impact")
                 .and_then(|v| v.as_bool())
@@ -421,11 +424,21 @@ pub extern "C" fn megascope_run_verb_json(
         }
 
         // Load index from `index_path` or build from `shards_json`
+        let sections = if verb_str == "dump" {
+            SectionSelection::for_dump(
+                args_map
+                    .get("section")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("all"),
+            )
+        } else {
+            tool_sections(verb_str)
+        };
         let (index, freshness) = match (
             cstr_to_opt_str(index_path).ok().flatten(),
             cstr_to_opt_str(shards_json).ok().flatten(),
         ) {
-            (Some(idx_p), _) => match load_snapshot(Path::new(idx_p)) {
+            (Some(idx_p), _) => match load_snapshot_sections(Path::new(idx_p), sections) {
                 Ok(idx) => (idx, IndexFreshness::Unchecked),
                 Err(e) => {
                     set_out_cstr(error_out, e);

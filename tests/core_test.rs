@@ -5,9 +5,10 @@ use megascope::ffi::{
 };
 use megascope::graph::ProgramIndex;
 use megascope::model::*;
-use megascope::query::execute_tool;
+use megascope::query::{REGISTERED_TOOLS, execute_tool, tool_sections};
 use megascope::snapshot::{
-    deserialize_snapshot, load_snapshot, merge_snapshots, save_snapshot, serialize_snapshot,
+    SectionSelection, deserialize_snapshot, deserialize_snapshot_sections, load_snapshot,
+    load_snapshot_sections, merge_snapshots, save_snapshot, serialize_snapshot,
 };
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -500,4 +501,292 @@ fn test_context_managers_and_guards_pagination() {
     assert_eq!(g_res["hasMore"], true);
     assert_eq!(g_res["nextOffset"], 3);
     assert_eq!(g_res["sites"].as_array().unwrap().len(), 2);
+}
+
+fn make_call(caller: &str, callee: &str, line: u32, context_id: u32) -> CallEdge {
+    CallEdge {
+        caller: caller.to_string(),
+        callee: callee.to_string(),
+        callee_raw: callee.to_string(),
+        module: "mod_a".to_string(),
+        file: "mod_a.py".to_string(),
+        line,
+        column: 4,
+        byte_start: 0,
+        byte_end: 0,
+        kind: CallEdgeKind::Direct,
+        confidence: EdgeConfidence::Proven,
+        execution_context: ExecutionContext::Sync,
+        is_awaited: false,
+        arg_constants: Vec::new(),
+        passed_dict_keys: Vec::new(),
+        context_id,
+    }
+}
+
+/// One module whose only call site sits inside a `try`, a `with` and a guard, so every tool that
+/// reads call-site contexts has something to report.
+fn make_control_flow_shard() -> ModuleShard {
+    let mut shard = make_empty_shard("mod_a", "mod_a.py");
+    let mut worker = make_entity(
+        "mod_a.worker",
+        "worker",
+        "mod_a",
+        "mod_a.py",
+        EntityKind::Function,
+    );
+    worker.raises.push(RaiseSite {
+        exception_type: "ValueError".to_string(),
+        message_expr: None,
+        is_explicit: true,
+        is_caught_locally: false,
+        line: 3,
+        column: 4,
+    });
+    let mut entry = make_entity(
+        "mod_a.entry",
+        "entry",
+        "mod_a",
+        "mod_a.py",
+        EntityKind::AsyncFunction,
+    );
+    entry.is_entry_point = true;
+    shard.entities.push(worker);
+    shard.entities.push(entry);
+    shard.entities.push(make_entity(
+        "mod_a.unused",
+        "unused",
+        "mod_a",
+        "mod_a.py",
+        EntityKind::Function,
+    ));
+    shard
+        .raw_calls
+        .push(make_call("mod_a.entry", "mod_a.worker", 10, 0));
+    shard
+        .raw_calls
+        .push(make_call("mod_a.worker", "time.sleep", 4, 1));
+    shard.raw_contexts.push(CallSiteContext {
+        context_id: 0,
+        caller: "mod_a.entry".to_string(),
+        callee: "mod_a.worker".to_string(),
+        file: "mod_a.py".to_string(),
+        line: 10,
+        column: 4,
+        execution_context: ExecutionContext::Sync,
+        is_awaited: false,
+        try_scopes: vec![TryScope {
+            handlers: vec![HandlerScope {
+                caught_types: vec!["ValueError".to_string()],
+                is_bare_except: false,
+                rethrows: false,
+                swallows: true,
+                line: 12,
+            }],
+            has_finally: false,
+            line: 9,
+        }],
+        with_scopes: vec![WithScope {
+            context_expr: "lock".to_string(),
+            var_name: None,
+            resource_kind: ResourceKind::ThreadingLock,
+            lock_identity: Some("lock".to_string()),
+            is_async: false,
+            line: 8,
+        }],
+        guards: vec![GuardScope {
+            kind: GuardKind::Condition,
+            expr: "ready".to_string(),
+            in_true_branch: true,
+            line: 7,
+        }],
+    });
+    shard.imports.push(ImportEdge {
+        importer_module: "mod_a".to_string(),
+        enclosing_entity: "mod_a.<module>".to_string(),
+        target_module: "time".to_string(),
+        imported_symbol: None,
+        alias: None,
+        file: "mod_a.py".to_string(),
+        line: 1,
+        column: 1,
+        byte_start: 0,
+        byte_end: 11,
+        is_type_checking: false,
+        is_lazy: false,
+        is_relative: false,
+        level: 0,
+    });
+    shard.channels.push(ChannelSite {
+        channel_id: "bus.jobs".to_string(),
+        channel_type_name: "Queue".to_string(),
+        category: "queue".to_string(),
+        op: ChannelOperation::Produce,
+        site_function_usr: "mod_a.worker".to_string(),
+        site_function_display: "mod_a.worker".to_string(),
+        file: "mod_a.py".to_string(),
+        line: 5,
+        column: 4,
+        guards: Vec::new(),
+    });
+    shard
+}
+
+#[test]
+fn test_selective_section_loading_matches_full_load() {
+    let idx = ProgramIndex::from_shards(
+        vec![make_control_flow_shard()],
+        "/repo".to_string(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let bytes = serialize_snapshot(&idx).unwrap();
+    let full = deserialize_snapshot(&bytes).unwrap();
+    assert_eq!(full, idx);
+    assert_eq!(
+        deserialize_snapshot_sections(&bytes, SectionSelection::ALL).unwrap(),
+        full
+    );
+
+    // Unselected payloads stay empty; selected ones equal the full decode.
+    let shards_only = deserialize_snapshot_sections(&bytes, SectionSelection::SHARDS).unwrap();
+    assert_eq!(shards_only.meta, full.meta);
+    assert_eq!(shards_only.shards, full.shards);
+    assert!(shards_only.entities.is_empty());
+    assert!(shards_only.calls.is_empty());
+    assert!(shards_only.contexts.is_empty());
+    assert!(shards_only.entity_by_qname.is_empty());
+
+    let graph_only = deserialize_snapshot_sections(&bytes, SectionSelection::GRAPH).unwrap();
+    assert_eq!(graph_only.meta, full.meta);
+    assert_eq!(graph_only.entities, full.entities);
+    assert_eq!(graph_only.calls, full.calls);
+    assert_eq!(graph_only.imports, full.imports);
+    assert_eq!(graph_only.channels, full.channels);
+    assert_eq!(graph_only.callers_by_callee, full.callers_by_callee);
+    assert!(graph_only.contexts.is_empty());
+    assert!(graph_only.shards.is_empty());
+
+    let control_flow_only =
+        deserialize_snapshot_sections(&bytes, SectionSelection::CONTROL_FLOW).unwrap();
+    assert_eq!(control_flow_only.contexts, full.contexts);
+    assert!(control_flow_only.entities.is_empty());
+    assert!(control_flow_only.shards.is_empty());
+
+    let meta_only = deserialize_snapshot_sections(&bytes, SectionSelection::META).unwrap();
+    assert_eq!(meta_only.meta, full.meta);
+    assert!(meta_only.entities.is_empty());
+    assert!(meta_only.contexts.is_empty());
+    assert!(meta_only.shards.is_empty());
+
+    // Every registered tool answers from its declared sections exactly as from a full load.
+    let cases: Vec<(&str, Value)> = vec![
+        ("get_callers", json!({"name": "mod_a.worker"})),
+        ("get_callees", json!({"name": "mod_a.entry"})),
+        ("get_call_paths", json!({"to": "time.sleep"})),
+        ("get_call_hierarchy", json!({"name": "mod_a.worker"})),
+        ("get_import_graph", json!({})),
+        ("get_import_chains", json!({"to": "time"})),
+        ("query_throw_propagation", json!({"name": "mod_a.worker"})),
+        ("query_nearest_catches", json!({"name": "mod_a.worker"})),
+        ("query_async_hazards", json!({})),
+        ("query_context_managers", json!({})),
+        ("query_guards", json!({})),
+        ("list_channels", json!({})),
+        ("query_channel", json!({"channel": "bus.jobs"})),
+        (
+            "query_channels_for_function",
+            json!({"name": "mod_a.worker"}),
+        ),
+        ("analyze_dead_code", json!({})),
+        ("analyze_change_impact", json!({"symbol": "mod_a.worker"})),
+        ("search_functions", json!({"query": "work"})),
+        ("lookup_function", json!({"name": "mod_a.worker"})),
+        ("list_entry_points", json!({})),
+        ("graph_summary", json!({})),
+    ];
+    for tool in REGISTERED_TOOLS {
+        assert!(
+            cases.iter().any(|(name, _)| *name == tool.name),
+            "no section-selection case for tool '{}'",
+            tool.name
+        );
+    }
+    for (tool, args) in &cases {
+        let args = args.as_object().unwrap();
+        let expected = execute_tool(tool, args, &full, IndexFreshness::Unchecked);
+        assert_eq!(expected.1, ExitCode::Success, "tool '{tool}' found nothing");
+        let selected = deserialize_snapshot_sections(&bytes, tool_sections(tool)).unwrap();
+        assert_eq!(
+            execute_tool(tool, args, &selected, IndexFreshness::Unchecked),
+            expected,
+            "tool '{tool}' answers differently from its declared sections"
+        );
+        // The fixture makes call-site contexts observable to every tool that declares them.
+        if tool_sections(tool).control_flow {
+            assert_ne!(
+                execute_tool(tool, args, &graph_only, IndexFreshness::Unchecked),
+                expected,
+                "tool '{tool}' declares control flow but does not depend on it here"
+            );
+        }
+    }
+    assert_eq!(tool_sections("get-callers"), SectionSelection::GRAPH);
+    assert_eq!(tool_sections("query-guards"), SectionSelection::QUERY);
+    assert_eq!(tool_sections("no-such-tool"), SectionSelection::QUERY);
+
+    // A corrupted section fails its checksum even when it is not selected.
+    let mut bad_shards = bytes.clone();
+    let last_idx = bad_shards.len() - 1;
+    bad_shards[last_idx] ^= 0xFF;
+    for selection in [
+        SectionSelection::META,
+        SectionSelection::GRAPH,
+        SectionSelection::QUERY,
+    ] {
+        assert!(
+            deserialize_snapshot_sections(&bad_shards, selection)
+                .unwrap_err()
+                .contains("Checksum mismatch in section")
+        );
+    }
+
+    // Merging snapshot files links the same index as linking their shards directly.
+    let tmp = std::env::temp_dir();
+    let pid = std::process::id();
+    let snap_a = tmp.join(format!("megascope_sel_a_{pid}.mgsc"));
+    let snap_b = tmp.join(format!("megascope_sel_b_{pid}.mgsc"));
+    let mut shard_b = make_empty_shard("mod_b", "mod_b.py");
+    shard_b.entities.push(make_entity(
+        "mod_b.helper",
+        "helper",
+        "mod_b",
+        "mod_b.py",
+        EntityKind::Function,
+    ));
+    let idx_b = ProgramIndex::from_shards(
+        vec![shard_b.clone()],
+        "/repo".to_string(),
+        Vec::new(),
+        Vec::new(),
+    );
+    save_snapshot(&snap_a, &idx).unwrap();
+    save_snapshot(&snap_b, &idx_b).unwrap();
+    assert_eq!(
+        load_snapshot_sections(&snap_a, SectionSelection::ALL).unwrap(),
+        load_snapshot(&snap_a).unwrap()
+    );
+    let merged = merge_snapshots(&[snap_a.clone(), snap_b.clone()], None, &[]).unwrap();
+    let linked = ProgramIndex::from_shards(
+        vec![make_control_flow_shard(), shard_b],
+        "/repo".to_string(),
+        Vec::new(),
+        Vec::new(),
+    );
+    assert_eq!(
+        serialize_snapshot(&merged).unwrap(),
+        serialize_snapshot(&linked).unwrap()
+    );
+    let _ = std::fs::remove_file(&snap_a);
+    let _ = std::fs::remove_file(&snap_b);
 }

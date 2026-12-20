@@ -1,6 +1,7 @@
 use crate::diff::analyze_change_impact;
 use crate::graph::ProgramIndex;
 use crate::model::*;
+use crate::snapshot::SectionSelection;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
@@ -28,6 +29,8 @@ pub struct ToolDescriptor {
     pub cli_name: &'static str,
     pub description: &'static str,
     pub records_key: Option<&'static str>,
+    /// Whether the tool reads `ProgramIndex::contexts` (the snapshot's control-flow section).
+    pub reads_control_flow: bool,
 }
 
 pub const REGISTERED_TOOLS: &[ToolDescriptor] = &[
@@ -36,126 +39,155 @@ pub const REGISTERED_TOOLS: &[ToolDescriptor] = &[
         cli_name: "get-callers",
         description: "Find direct callers of a function, method, or class across modules",
         records_key: Some("callers"),
+        reads_control_flow: false,
     },
     ToolDescriptor {
         name: "get_callees",
         cli_name: "get-callees",
         description: "Find direct callees of a function, method, or module initializer",
         records_key: Some("callees"),
+        reads_control_flow: false,
     },
     ToolDescriptor {
         name: "get_call_paths",
         cli_name: "get-call-paths",
         description: "Find interprocedural call paths between functions or toward a target",
         records_key: Some("paths"),
+        reads_control_flow: false,
     },
     ToolDescriptor {
         name: "get_call_hierarchy",
         cli_name: "get-call-hierarchy",
         description: "Inspect class MRO/Protocol hierarchy or multi-hop caller/callee hierarchy",
         records_key: None,
+        reads_control_flow: false,
     },
     ToolDescriptor {
         name: "get_import_graph",
         cli_name: "get-import-graph",
         description: "Query cross-module import edges (runtime and TYPE_CHECKING)",
         records_key: Some("imports"),
+        reads_control_flow: false,
     },
     ToolDescriptor {
         name: "get_import_chains",
         cli_name: "get-import-chains",
         description: "Find transitive import chains explaining why module A imports package B",
         records_key: Some("chains"),
+        reads_control_flow: false,
     },
     ToolDescriptor {
         name: "query_throw_propagation",
         cli_name: "query-throw-propagation",
         description: "Trace interprocedural exception propagation and uncaught escape paths",
         records_key: Some("paths"),
+        reads_control_flow: true,
     },
     ToolDescriptor {
         name: "query_nearest_catches",
         cli_name: "query-nearest-catches",
         description: "Find nearest enclosing try/except handlers along caller chains",
         records_key: Some("catches"),
+        reads_control_flow: true,
     },
     ToolDescriptor {
         name: "query_async_hazards",
         cli_name: "query-async-hazards",
         description: "Find paths from async def coroutines to synchronous blocking calls or threading locks",
         records_key: Some("hazards"),
+        reads_control_flow: false,
     },
     ToolDescriptor {
         name: "query_context_managers",
         cli_name: "query-context-managers",
         description: "Query active with/async with context managers, RAII guards, and lock acquisition order",
         records_key: Some("sites"),
+        reads_control_flow: true,
     },
     ToolDescriptor {
         name: "query_guards",
         cli_name: "query-guards",
         description: "Query conditional guards enclosing call sites",
         records_key: Some("sites"),
+        reads_control_flow: true,
     },
     ToolDescriptor {
         name: "list_channels",
         cli_name: "list-channels",
         description: "List all indexed producer/consumer channels, queues, and buses",
         records_key: Some("channels"),
+        reads_control_flow: false,
     },
     ToolDescriptor {
         name: "query_channel",
         cli_name: "query-channel",
         description: "Query producers and consumers of a specific named channel",
         records_key: Some("sites"),
+        reads_control_flow: false,
     },
     ToolDescriptor {
         name: "query_channels_for_function",
         cli_name: "query-channels-for-function",
         description: "Query all channels produced or consumed by a function",
         records_key: Some("sites"),
+        reads_control_flow: false,
     },
     ToolDescriptor {
         name: "analyze_dead_code",
         cli_name: "analyze-dead-code",
         description: "Whole-program entry-point reachability analysis across modules, classes, and functions",
         records_key: Some("dead"),
+        reads_control_flow: false,
     },
     ToolDescriptor {
         name: "analyze_change_impact",
         cli_name: "analyze-change-impact",
         description: "Determine which entry points, tests, and callers are transitively affected by changes",
         records_key: Some("affectedEntities"),
+        reads_control_flow: false,
     },
     ToolDescriptor {
         name: "search_functions",
         cli_name: "search-functions",
         description: "Search indexed entities by substring or pattern",
         records_key: Some("matches"),
+        reads_control_flow: false,
     },
     ToolDescriptor {
         name: "lookup_function",
         cli_name: "lookup-function",
         description: "Look up detailed metadata for a function, method, class, or module",
         records_key: None,
+        reads_control_flow: false,
     },
     ToolDescriptor {
         name: "list_entry_points",
         cli_name: "list-entry-points",
         description: "List all discovered and configured program entry points",
         records_key: Some("entryPoints"),
+        reads_control_flow: false,
     },
     ToolDescriptor {
         name: "graph_summary",
         cli_name: "graph-summary",
         description: "Return whole-program entity, call, and import graph summary statistics",
         records_key: None,
+        reads_control_flow: true,
     },
 ];
 
 pub fn find_tool_descriptor(name: &str) -> Option<&'static ToolDescriptor> {
     let norm = normalize_tool_name(name);
     REGISTERED_TOOLS.iter().find(|t| t.name == norm)
+}
+
+/// Snapshot sections `tool_name` reads. An index loaded with this selection answers the tool
+/// exactly like a fully loaded one.
+pub fn tool_sections(tool_name: &str) -> SectionSelection {
+    match find_tool_descriptor(tool_name) {
+        Some(desc) if !desc.reads_control_flow => SectionSelection::GRAPH,
+        _ => SectionSelection::QUERY,
+    }
 }
 
 /// Executes a named `megascope` tool against `index` and stamps `status` and `indexScope`.
