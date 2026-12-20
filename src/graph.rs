@@ -715,54 +715,17 @@ impl ProgramIndex {
     }
 
     pub fn rebuild_lookup_tables(&mut self) {
-        self.entity_by_qname.clear();
-        self.entities_by_qname.clear();
-        self.entity_by_usr.clear();
-        self.entities_by_short_name.clear();
-        self.callees_by_caller.clear();
-        self.callers_by_callee.clear();
-        self.imports_by_importer.clear();
-        self.importers_by_target.clear();
-        self.bases_by_override.clear();
-        self.factories_by_returned.clear();
-
-        for (i, ent) in self.entities.iter().enumerate() {
-            self.entity_by_qname.insert(ent.qualified_name.clone(), i);
-            self.entities_by_qname
-                .entry(ent.qualified_name.clone())
-                .or_default()
-                .push(i);
-            self.entity_by_usr.insert(ent.usr.clone(), i);
-            self.entities_by_short_name
-                .entry(ent.name.clone())
-                .or_default()
-                .push(i);
-        }
-
-        for (i, edge) in self.calls.iter().enumerate() {
-            self.callees_by_caller
-                .entry(edge.caller.clone())
-                .or_default()
-                .push(i);
-            self.callers_by_callee
-                .entry(edge.callee.clone())
-                .or_default()
-                .push(i);
-        }
-
-        for (i, imp) in self.imports.iter().enumerate() {
-            self.imports_by_importer
-                .entry(imp.importer_module.clone())
-                .or_default()
-                .push(i);
-            self.importers_by_target
-                .entry(imp.target_module.clone())
-                .or_default()
-                .push(i);
-        }
-
-        invert_name_lists(&self.method_overrides, &mut self.bases_by_override);
-        invert_name_lists(&self.function_returns, &mut self.factories_by_returned);
+        let entities = &self.entities;
+        self.entity_by_qname = last_index_by_key(entities.iter().map(|e| &e.qualified_name));
+        self.entities_by_qname = indices_by_key(entities.iter().map(|e| &e.qualified_name));
+        self.entity_by_usr = last_index_by_key(entities.iter().map(|e| &e.usr));
+        self.entities_by_short_name = indices_by_key(entities.iter().map(|e| &e.name));
+        self.callees_by_caller = indices_by_key(self.calls.iter().map(|c| &c.caller));
+        self.callers_by_callee = indices_by_key(self.calls.iter().map(|c| &c.callee));
+        self.imports_by_importer = indices_by_key(self.imports.iter().map(|i| &i.importer_module));
+        self.importers_by_target = indices_by_key(self.imports.iter().map(|i| &i.target_module));
+        self.bases_by_override = invert_name_lists(&self.method_overrides);
+        self.factories_by_returned = invert_name_lists(&self.function_returns);
     }
 
     /// Returns direct callees of `caller_qname`, expanding dynamic dispatch / MRO overrides
@@ -895,26 +858,46 @@ impl ProgramIndex {
     }
 }
 
-/// Fills `inverse` with `member -> Vec<key>` for every `key -> Vec<member>` entry of `forward`.
-/// Each member lists its keys once, in the key order of `forward`.
-fn invert_name_lists(
-    forward: &BTreeMap<String, Vec<String>>,
-    inverse: &mut BTreeMap<String, Vec<String>>,
-) {
+/// Maps each key to the ascending positions of the items that carry it.
+///
+/// Positions are grouped by hash first, so the ordered map costs one string clone and one
+/// ordered insertion per distinct key rather than per item.
+fn indices_by_key<'a>(keys: impl Iterator<Item = &'a String>) -> BTreeMap<String, Vec<usize>> {
+    let mut groups: std::collections::HashMap<&str, Vec<usize>> = Default::default();
+    for (i, key) in keys.enumerate() {
+        groups.entry(key).or_default().push(i);
+    }
+    let mut sorted: Vec<(&str, Vec<usize>)> = groups.into_iter().collect();
+    sorted.sort_unstable_by_key(|&(key, _)| key);
+    sorted
+        .into_iter()
+        .map(|(key, indices)| (key.to_string(), indices))
+        .collect()
+}
+
+/// Maps each key to the position of the last item that carries it.
+fn last_index_by_key<'a>(keys: impl Iterator<Item = &'a String>) -> BTreeMap<String, usize> {
+    keys.enumerate().map(|(i, key)| (key.clone(), i)).collect()
+}
+
+/// Returns `member -> Vec<key>` for every `key -> Vec<member>` entry of `forward`. Each member
+/// lists its keys once, in the key order of `forward`.
+fn invert_name_lists(forward: &BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<String>> {
+    let mut inverse: std::collections::HashMap<&str, Vec<&String>> = Default::default();
     for (key, members) in forward {
         for member in members {
-            match inverse.get_mut(member) {
-                Some(keys) => {
-                    if keys.last() != Some(key) {
-                        keys.push(key.clone());
-                    }
-                }
-                None => {
-                    inverse.insert(member.clone(), vec![key.clone()]);
-                }
+            let keys = inverse.entry(member).or_default();
+            if keys.last() != Some(&key) {
+                keys.push(key);
             }
         }
     }
+    let mut sorted: Vec<(&str, Vec<&String>)> = inverse.into_iter().collect();
+    sorted.sort_unstable_by_key(|&(member, _)| member);
+    sorted
+        .into_iter()
+        .map(|(member, keys)| (member.to_string(), keys.into_iter().cloned().collect()))
+        .collect()
 }
 
 fn compute_mro(cls: &str, class_bases: &BTreeMap<String, Vec<String>>) -> Vec<String> {
