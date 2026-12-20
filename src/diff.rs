@@ -1,7 +1,7 @@
 use crate::graph::ProgramIndex;
 use crate::model::*;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -149,13 +149,13 @@ pub fn compute_semantic_diff(
         }
         // For removed entities, find callers in `before` or `after` that referenced them
         for rem in &removed_entities {
-            for edge in before.effective_callers(rem) {
-                if after.entity_by_qname.contains_key(&edge.caller) {
-                    seeds.insert(edge.caller);
+            for e in before.effective_caller_edges(rem) {
+                if after.entity_by_qname.contains_key(&e.edge.caller) {
+                    seeds.insert(e.edge.caller.clone());
                 }
             }
-            for edge in after.effective_callers(rem) {
-                seeds.insert(edge.caller);
+            for e in after.effective_caller_edges(rem) {
+                seeds.insert(e.edge.caller.clone());
             }
         }
         let seed_vec: Vec<String> = seeds.into_iter().collect();
@@ -271,9 +271,9 @@ pub fn analyze_change_impact(
 
     for f in files {
         let clean = f.trim_start_matches("./");
+        let path_suffix = format!("/{clean}");
         for ent in &index.entities {
-            if ent.file == clean || ent.file.ends_with(&format!("/{clean}")) || ent.module == clean
-            {
+            if ent.file == clean || ent.file.ends_with(&path_suffix) || ent.module == clean {
                 seeds.insert(ent.qualified_name.clone());
             }
         }
@@ -282,12 +282,14 @@ pub fn analyze_change_impact(
     if let Some(patch_str) = patch {
         let file_ranges = parse_unified_diff(patch_str);
         for (file, ranges) in file_ranges {
+            let path_suffix = format!("/{file}");
+            let in_file = |ent: &EntityNode| ent.file == file || ent.file.ends_with(&path_suffix);
             let mut matched_in_file = false;
             for ent in &index.entities {
                 if ent.kind == EntityKind::Module {
                     continue;
                 }
-                if ent.file == file || ent.file.ends_with(&format!("/{file}")) {
+                if in_file(ent) {
                     for &(r_start, r_end) in &ranges {
                         if ent.line <= r_end && ent.end_line >= r_start {
                             seeds.insert(ent.qualified_name.clone());
@@ -298,9 +300,7 @@ pub fn analyze_change_impact(
             }
             if !matched_in_file {
                 for ent in &index.entities {
-                    if ent.kind == EntityKind::Module
-                        && (ent.file == file || ent.file.ends_with(&format!("/{file}")))
-                    {
+                    if ent.kind == EntityKind::Module && in_file(ent) {
                         seeds.insert(ent.qualified_name.clone());
                     }
                 }
@@ -317,30 +317,49 @@ pub fn compute_impact_from_seeds(
     seeds: &[String],
     max_depth: usize,
 ) -> ImpactReport {
-    let mut visited: BTreeMap<String, (usize, Vec<String>)> = BTreeMap::new();
-    let mut queue: VecDeque<(String, usize, Vec<String>)> = VecDeque::new();
-
-    for seed in seeds {
-        let path = vec![seed.clone()];
-        visited.insert(seed.clone(), (0, path.clone()));
-        queue.push_back((seed.clone(), 0, path));
+    /// A visited name with its BFS distance and the node it was discovered from.
+    struct Visit<'a> {
+        name: &'a str,
+        distance: usize,
+        parent: Option<usize>,
     }
 
-    while let Some((cur, dist, path)) = queue.pop_front() {
+    // `visits` is both the discovery-ordered BFS queue and the record of shortest paths.
+    let mut visits: Vec<Visit> = Vec::new();
+    let mut visited: HashSet<&str> = HashSet::new();
+    for seed in seeds {
+        if visited.insert(seed) {
+            visits.push(Visit {
+                name: seed,
+                distance: 0,
+                parent: None,
+            });
+        }
+    }
+
+    let mut module_init = String::new();
+    let mut next = 0;
+    while next < visits.len() {
+        let cur = visits[next].name;
+        let dist = visits[next].distance;
+        let parent = Some(next);
+        next += 1;
         if dist >= max_depth {
             continue;
         }
         // 1. Reverse call graph edges
-        for edge in index.effective_callers(&cur) {
-            if !visited.contains_key(&edge.caller) {
-                let mut next_path = path.clone();
-                next_path.push(edge.caller.clone());
-                visited.insert(edge.caller.clone(), (dist + 1, next_path.clone()));
-                queue.push_back((edge.caller, dist + 1, next_path));
+        for e in index.effective_caller_edges(cur) {
+            let caller = e.edge.caller.as_str();
+            if visited.insert(caller) {
+                visits.push(Visit {
+                    name: caller,
+                    distance: dist + 1,
+                    parent,
+                });
             }
         }
         // 2. If `cur` is a module initializer, also propagate to importers' `<module>`
-        if let Some(&ent_idx) = index.entity_by_qname.get(&cur) {
+        if let Some(&ent_idx) = index.entity_by_qname.get(cur) {
             let ent = &index.entities[ent_idx];
             if ent.kind == EntityKind::Module {
                 if let Some(imp_indices) = index.importers_by_target.get(&ent.module) {
@@ -349,14 +368,18 @@ pub fn compute_impact_from_seeds(
                         if imp.is_type_checking {
                             continue;
                         }
-                        let importer_mod_ent = format!("{}.<module>", imp.importer_module);
-                        if index.entity_by_qname.contains_key(&importer_mod_ent)
-                            && !visited.contains_key(&importer_mod_ent)
-                        {
-                            let mut next_path = path.clone();
-                            next_path.push(importer_mod_ent.clone());
-                            visited.insert(importer_mod_ent.clone(), (dist + 1, next_path.clone()));
-                            queue.push_back((importer_mod_ent, dist + 1, next_path));
+                        module_init.clear();
+                        module_init.push_str(&imp.importer_module);
+                        module_init.push_str(".<module>");
+                        if let Some(&importer_idx) = index.entity_by_qname.get(&module_init) {
+                            let importer = index.entities[importer_idx].qualified_name.as_str();
+                            if visited.insert(importer) {
+                                visits.push(Visit {
+                                    name: importer,
+                                    distance: dist + 1,
+                                    parent,
+                                });
+                            }
                         }
                     }
                 }
@@ -368,9 +391,18 @@ pub fn compute_impact_from_seeds(
     let mut affected_entry_points = Vec::new();
     let mut affected_tests = Vec::new();
 
-    for (qname, (distance, path)) in visited {
-        if let Some(&idx) = index.entity_by_qname.get(&qname) {
+    for visit in &visits {
+        if let Some(&idx) = index.entity_by_qname.get(visit.name) {
             let ent = &index.entities[idx];
+            // Shortest discovery path from a seed to this entity, seed first.
+            let mut path = Vec::with_capacity(visit.distance + 1);
+            path.push(visit.name.to_string());
+            let mut at = visit.parent;
+            while let Some(p) = at {
+                path.push(visits[p].name.to_string());
+                at = visits[p].parent;
+            }
+            path.reverse();
             let is_test = is_test_path(&ent.file, &ent.module)
                 || ent.name.starts_with("test_")
                 || ent.entry_point_kind.as_deref() == Some("pytest");
@@ -386,7 +418,7 @@ pub fn compute_impact_from_seeds(
                 file: ent.file.clone(),
                 line: ent.line,
                 kind: ent.kind,
-                distance,
+                distance: visit.distance,
                 is_entry_point: ent.is_entry_point,
                 entry_point_kind: ent.entry_point_kind.clone(),
                 is_test,
