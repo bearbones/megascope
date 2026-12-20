@@ -1,13 +1,12 @@
 use crate::graph::ProgramIndex;
 use crate::model::*;
 use memmap2::Mmap;
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Cursor, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
@@ -426,11 +425,61 @@ pub fn load_shards_json_file(path: &Path) -> Result<Vec<ModuleShard>, String> {
     parse_shards_json_str(&raw)
 }
 
+/// The most threads `map_concurrently` uses. Each decodes one input at a time, so this also
+/// bounds how many inputs are mapped and parsed at once.
+const MAX_DECODE_THREADS: usize = 8;
+
+/// Applies `f` to every item and returns the results in item order. More than one item is
+/// spread over scoped threads (as many as the machine has cores, at most
+/// `MAX_DECODE_THREADS`) that end with the call: nothing outlives it in the calling process,
+/// which matters to a host that loads this library through the C ABI. A panic in `f` is
+/// re-raised on the calling thread.
+fn map_concurrently<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism()
+        .map_or(1, |n| n.get())
+        .min(MAX_DECODE_THREADS)
+        .min(items.len());
+    if threads <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let next = AtomicUsize::new(0);
+    let mut results: Vec<Option<R>> = items.iter().map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..threads)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(item) = items.get(i) else { break };
+                        done.push((i, f(item)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for worker in workers {
+            match worker.join() {
+                Ok(done) => {
+                    for (i, result) in done {
+                        results[i] = Some(result);
+                    }
+                }
+                Err(panic) => std::panic::resume_unwind(panic),
+            }
+        }
+    });
+    results
+        .into_iter()
+        .map(|r| r.expect("every item was claimed by a worker"))
+        .collect()
+}
+
 /// Loads every shard JSON file in `paths`, decoding the files concurrently, and returns their
 /// shards concatenated in `paths` order. Fails with the error of the first file that fails.
 pub fn load_shards_json_files(paths: &[PathBuf]) -> Result<Vec<ModuleShard>, String> {
     let decoded: Vec<Result<Vec<ModuleShard>, String>> =
-        paths.par_iter().map(|p| load_shards_json_file(p)).collect();
+        map_concurrently(paths, |p| load_shards_json_file(p));
     let mut all_shards = Vec::new();
     for shards in decoded {
         all_shards.extend(shards?);
@@ -840,17 +889,14 @@ pub fn merge_snapshots(
 
     // Inputs are decoded concurrently and folded in argument order, so neither the merged
     // index nor the error reported for a bad input depends on scheduling.
-    let decoded: Vec<Result<MergeInput, String>> = input_paths
-        .par_iter()
-        .map(|p| {
-            if p.to_string_lossy().ends_with(".json") {
-                load_shards_json_file(p).map(MergeInput::Shards)
-            } else {
-                load_snapshot_sections(p, SectionSelection::SHARDS)
-                    .map(|snap| MergeInput::Snapshot(snap.meta, snap.shards))
-            }
-        })
-        .collect();
+    let decoded: Vec<Result<MergeInput, String>> = map_concurrently(input_paths, |p| {
+        if p.to_string_lossy().ends_with(".json") {
+            load_shards_json_file(p).map(MergeInput::Shards)
+        } else {
+            load_snapshot_sections(p, SectionSelection::SHARDS)
+                .map(|snap| MergeInput::Snapshot(snap.meta, snap.shards))
+        }
+    });
     for input in decoded {
         match input? {
             MergeInput::Shards(shards) => all_shards.extend(shards),
