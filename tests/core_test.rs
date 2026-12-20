@@ -170,6 +170,110 @@ fn test_deterministic_linking_and_function_pointer_returns() {
 }
 
 #[test]
+fn test_saved_snapshot_layout_and_bytes() {
+    let mut shard = make_empty_shard("mod_a", "mod_a.py");
+    shard.entities.push(make_entity(
+        "mod_a.worker",
+        "worker",
+        "mod_a",
+        "mod_a.py",
+        EntityKind::Function,
+    ));
+    shard.raw_calls.push(CallEdge {
+        caller: "mod_a.worker".to_string(),
+        callee: "time.sleep".to_string(),
+        callee_raw: "sleep".to_string(),
+        module: "mod_a".to_string(),
+        file: "mod_a.py".to_string(),
+        line: 4,
+        column: 4,
+        byte_start: 0,
+        byte_end: 0,
+        kind: CallEdgeKind::Direct,
+        confidence: EdgeConfidence::Proven,
+        execution_context: ExecutionContext::Sync,
+        is_awaited: false,
+        arg_constants: Vec::new(),
+        passed_dict_keys: Vec::new(),
+        context_id: 0,
+    });
+    shard.imports.push(ImportEdge {
+        importer_module: "mod_a".to_string(),
+        enclosing_entity: "mod_a.<module>".to_string(),
+        target_module: "time".to_string(),
+        imported_symbol: None,
+        alias: None,
+        file: "mod_a.py".to_string(),
+        line: 1,
+        column: 1,
+        byte_start: 0,
+        byte_end: 11,
+        is_type_checking: false,
+        is_lazy: false,
+        is_relative: false,
+        level: 0,
+    });
+    let idx = ProgramIndex::from_shards(vec![shard], "/repo".to_string(), Vec::new(), Vec::new());
+    let bytes = serialize_snapshot(&idx).unwrap();
+    assert_eq!(deserialize_snapshot(&bytes).unwrap(), idx);
+
+    // The directory lists five contiguous sections behind the 188-byte header, each with the
+    // checksum of its payload.
+    let hdr_len = 8 + 4 + 4 + 24 + (5 * 28) + 8;
+    assert_eq!(
+        u64::from_le_bytes(bytes[hdr_len - 8..hdr_len].try_into().unwrap()),
+        xxh3_64(&bytes[..hdr_len - 8])
+    );
+    let mut expected_offset = hdr_len as u64;
+    let mut payloads: Vec<&[u8]> = Vec::new();
+    for i in 0..5 {
+        let pos = 40 + i * 28;
+        let kind = u32::from_le_bytes(bytes[pos..pos + 4].try_into().unwrap());
+        let offset = u64::from_le_bytes(bytes[pos + 4..pos + 12].try_into().unwrap());
+        let length = u64::from_le_bytes(bytes[pos + 12..pos + 20].try_into().unwrap());
+        let checksum = u64::from_le_bytes(bytes[pos + 20..pos + 28].try_into().unwrap());
+        assert_eq!(kind as usize, i + 1);
+        assert_eq!(offset, expected_offset);
+        let payload = &bytes[offset as usize..(offset + length) as usize];
+        assert_eq!(checksum, xxh3_64(payload));
+        payloads.push(payload);
+        expected_offset = offset + length;
+    }
+    assert_eq!(expected_offset, bytes.len() as u64);
+
+    // The strings section holds entity, call and import identity strings in first-seen order.
+    let strings: Vec<String> = serde_json::from_slice(payloads[1]).unwrap();
+    assert_eq!(
+        strings,
+        [
+            "test::mod_a.worker",
+            "mod_a.worker",
+            "worker",
+            "mod_a",
+            "mod_a.py",
+            "time.sleep",
+            "time"
+        ]
+    );
+
+    // Saving streams the same bytes to disk, replaces an existing file, and leaves no temp file.
+    let dir = std::env::temp_dir().join(format!("megascope_save_{}", std::process::id()));
+    let path = dir.join("index.mgsc");
+    save_snapshot(&path, &idx).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    std::fs::write(&path, b"stale and longer than nothing").unwrap();
+    save_snapshot(&path, &idx).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert_eq!(load_snapshot(&path).unwrap(), idx);
+    let names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["index.mgsc"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_c_abi_bake_merge_and_query() {
     let dir = std::env::temp_dir().join(format!("megascope_test_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

@@ -2,10 +2,12 @@ use crate::graph::ProgramIndex;
 use crate::model::*;
 use memmap2::Mmap;
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{self, BufWriter, Cursor, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use xxhash_rust::xxh3::xxh3_64;
+use std::sync::atomic::{AtomicU64, Ordering};
+use xxhash_rust::xxh3::{Xxh3, xxh3_64};
 
 pub const PYRX_MAGIC: &[u8; 8] = b"PYRX\x00\x01\x00\x00";
 pub const PYRX_FORMAT_VERSION: u32 = 1;
@@ -222,76 +224,150 @@ pub fn resolve_index_path(explicit: Option<&Path>, project_root: Option<&Path>) 
     PathBuf::from(".megascope").join("megascope.mgsc")
 }
 
-fn append_section(
-    out: &mut Vec<u8>,
+/// Borrowed view of the graph section; field names and order mirror `GraphSectionPayload`.
+#[derive(Serialize)]
+struct GraphSectionRef<'a> {
+    entities: &'a [EntityNode],
+    calls: &'a [CallEdge],
+    imports: &'a [ImportEdge],
+    schemas: &'a [ClassSchema],
+    env_accesses: &'a [EnvAccess],
+    subclasses: &'a BTreeMap<String, Vec<String>>,
+    method_overrides: &'a BTreeMap<String, Vec<String>>,
+    suppressions_by_file: &'a BTreeMap<String, Vec<InlineSuppression>>,
+    lock_acquisitions: &'a BTreeMap<String, Vec<(String, u32, bool)>>,
+    await_under_threading_lock: &'a [(String, String, u32, u32)],
+    channels: &'a [ChannelSite],
+    function_returns: &'a BTreeMap<String, Vec<String>>,
+}
+
+/// Collects the identity strings of entities, call edges and import edges in first-seen order.
+fn collect_interned_strings(index: &ProgramIndex) -> Vec<&str> {
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut strings: Vec<&str> = Vec::new();
+    let mut intern = |s| {
+        if seen.insert(s) {
+            strings.push(s);
+        }
+    };
+    for ent in &index.entities {
+        intern(&ent.usr);
+        intern(&ent.qualified_name);
+        intern(&ent.name);
+        intern(&ent.module);
+        intern(&ent.file);
+    }
+    for edge in &index.calls {
+        intern(&edge.caller);
+        intern(&edge.callee);
+        intern(&edge.file);
+    }
+    for imp in &index.imports {
+        intern(&imp.importer_module);
+        intern(&imp.target_module);
+        intern(&imp.file);
+    }
+    strings
+}
+
+const SECTION_COUNT: usize = 5;
+const HEADER_LEN: usize = 8 + 4 + 4 + 24 + (SECTION_COUNT * 28) + 8;
+const SECTION_BUFFER_BYTES: usize = 256 * 1024;
+
+/// Forwards section bytes to `inner` while hashing and counting them.
+struct SectionSink<'w, W: Write> {
+    inner: &'w mut W,
+    hasher: Xxh3,
+    length: u64,
+}
+
+impl<W: Write> Write for SectionSink<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        self.length += written as u64;
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+impl SectionEntry {
+    /// Offset of the first byte after this section.
+    fn end(&self) -> u64 {
+        self.offset + self.length
+    }
+}
+
+/// Streams `payload` as JSON to `out`, which is positioned at `offset`, and returns its
+/// directory entry.
+fn write_section<W: Write>(
+    out: &mut W,
     kind: SectionKind,
+    offset: u64,
     payload: &impl Serialize,
 ) -> Result<SectionEntry, String> {
-    let start = out.len();
-    serde_json::to_writer(&mut *out, payload)
+    let sink = SectionSink {
+        inner: out,
+        hasher: Xxh3::new(),
+        length: 0,
+    };
+    let mut buffered = BufWriter::with_capacity(SECTION_BUFFER_BYTES, sink);
+    serde_json::to_writer(&mut buffered, payload)
         .map_err(|e| format!("{kind:?} serialize error: {e}"))?;
-    let bytes = &out[start..];
+    let sink = buffered
+        .into_inner()
+        .map_err(|e| format!("{kind:?} serialize error: {}", e.error()))?;
     Ok(SectionEntry {
         kind,
-        offset: start as u64,
-        length: bytes.len() as u64,
-        checksum: xxh3_64(bytes),
+        offset,
+        length: sink.length,
+        checksum: sink.hasher.digest(),
     })
 }
 
-/// Serializes `ProgramIndex` into deterministic `.pyrx` / `.mgsc` bytes.
-pub fn serialize_snapshot(index: &ProgramIndex) -> Result<Vec<u8>, String> {
-    let mut string_table = StringTable::new();
-    for ent in &index.entities {
-        string_table.intern(&ent.usr);
-        string_table.intern(&ent.qualified_name);
-        string_table.intern(&ent.name);
-        string_table.intern(&ent.module);
-        string_table.intern(&ent.file);
-    }
-    for edge in &index.calls {
-        string_table.intern(&edge.caller);
-        string_table.intern(&edge.callee);
-        string_table.intern(&edge.file);
-    }
-    for imp in &index.imports {
-        string_table.intern(&imp.importer_module);
-        string_table.intern(&imp.target_module);
-        string_table.intern(&imp.file);
-    }
+/// Writes the deterministic `.pyrx` / `.mgsc` encoding of `index` to `out`, which must be
+/// positioned at the start of an empty destination.
+///
+/// Section payloads are streamed into their final positions behind a reserved header; the
+/// checksummed directory is filled in afterwards, so the snapshot is never held in memory.
+fn write_snapshot<W: Write + Seek>(index: &ProgramIndex, out: &mut W) -> Result<(), String> {
+    let io_err = |e: io::Error| format!("Snapshot write error: {e}");
+    out.write_all(&[0u8; HEADER_LEN]).map_err(io_err)?;
 
-    const SECTION_COUNT: usize = 5;
-    let header_len = 8 + 4 + 4 + 24 + (SECTION_COUNT * 28) + 8;
-    // Write payloads in their final positions, then fill in the checksummed directory.
-    let mut out = vec![0; header_len];
-    let meta = append_section(&mut out, SectionKind::Meta, &index.meta)?;
-    let strings = append_section(&mut out, SectionKind::Strings, &string_table.strings)?;
-    drop(string_table);
-    let graph_payload = GraphSectionPayload {
-        entities: index.entities.clone(),
-        calls: index.calls.clone(),
-        imports: index.imports.clone(),
-        schemas: index.schemas.clone(),
-        env_accesses: index.env_accesses.clone(),
-        subclasses: index.subclasses.clone(),
-        method_overrides: index.method_overrides.clone(),
-        suppressions_by_file: index.suppressions_by_file.clone(),
-        lock_acquisitions: index.lock_acquisitions.clone(),
-        await_under_threading_lock: index.await_under_threading_lock.clone(),
-        channels: index.channels.clone(),
-        function_returns: index.function_returns.clone(),
-    };
-    let graph = append_section(&mut out, SectionKind::Graph, &graph_payload)?;
-    drop(graph_payload);
-    let entries: [_; SECTION_COUNT] = [
-        meta,
-        strings,
-        graph,
-        append_section(&mut out, SectionKind::ControlFlow, &index.contexts)?,
-        append_section(&mut out, SectionKind::Shards, &index.shards)?,
-    ];
+    let meta = write_section(out, SectionKind::Meta, HEADER_LEN as u64, &index.meta)?;
+    let strings = write_section(
+        out,
+        SectionKind::Strings,
+        meta.end(),
+        &collect_interned_strings(index),
+    )?;
+    let graph = write_section(
+        out,
+        SectionKind::Graph,
+        strings.end(),
+        &GraphSectionRef {
+            entities: &index.entities,
+            calls: &index.calls,
+            imports: &index.imports,
+            schemas: &index.schemas,
+            env_accesses: &index.env_accesses,
+            subclasses: &index.subclasses,
+            method_overrides: &index.method_overrides,
+            suppressions_by_file: &index.suppressions_by_file,
+            lock_acquisitions: &index.lock_acquisitions,
+            await_under_threading_lock: &index.await_under_threading_lock,
+            channels: &index.channels,
+            function_returns: &index.function_returns,
+        },
+    )?;
+    let control_flow = write_section(out, SectionKind::ControlFlow, graph.end(), &index.contexts)?;
+    let shards = write_section(out, SectionKind::Shards, control_flow.end(), &index.shards)?;
+    let entries: [SectionEntry; SECTION_COUNT] = [meta, strings, graph, control_flow, shards];
 
-    let mut header_buf = Vec::with_capacity(header_len);
+    let mut header_buf = Vec::with_capacity(HEADER_LEN);
     header_buf.extend_from_slice(PYRX_MAGIC);
     header_buf.extend_from_slice(&PYRX_FORMAT_VERSION.to_le_bytes());
     header_buf.extend_from_slice(&(SECTION_COUNT as u32).to_le_bytes());
@@ -312,14 +388,23 @@ pub fn serialize_snapshot(index: &ProgramIndex) -> Result<Vec<u8>, String> {
     let hdr_checksum = xxh3_64(&header_buf);
     header_buf.extend_from_slice(&hdr_checksum.to_le_bytes());
 
-    out[..header_len].copy_from_slice(&header_buf);
-    Ok(out)
+    out.seek(SeekFrom::Start(0)).map_err(io_err)?;
+    out.write_all(&header_buf).map_err(io_err)?;
+    Ok(())
 }
 
-/// Saves `ProgramIndex` atomically to `path`.
+/// Serializes `ProgramIndex` into deterministic `.pyrx` / `.mgsc` bytes.
+pub fn serialize_snapshot(index: &ProgramIndex) -> Result<Vec<u8>, String> {
+    let mut out = Cursor::new(Vec::new());
+    write_snapshot(index, &mut out)?;
+    Ok(out.into_inner())
+}
+
+/// Saves `ProgramIndex` atomically to `path`, streaming the snapshot into the temporary file.
 pub fn save_snapshot(path: &Path, index: &ProgramIndex) -> Result<(), String> {
-    let bytes = serialize_snapshot(index)?;
-    write_file_atomically(path, &bytes)
+    static SAVE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let tag = SAVE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    write_atomically_with(path, tag, |file, _tmp_path| write_snapshot(index, file))
 }
 
 /// Saves a single `ModuleShard` as JSON to `path` atomically.
@@ -351,6 +436,19 @@ pub fn parse_shards_json_str(raw: &str) -> Result<Vec<ModuleShard>, String> {
 
 /// Writes `bytes` to `path` via a unique temporary file in the same directory, `sync_all`, and atomic rename.
 pub fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_atomically_with(path, xxh3_64(bytes), |file, tmp_path| {
+        file.write_all(bytes)
+            .map_err(|e| format!("Failed to write temp file '{}': {e}", tmp_path.display()))
+    })
+}
+
+/// Creates a temporary file next to `path` (named after the process id and `tag`), lets `fill`
+/// write its contents, then `sync_all`s it and atomically renames it over `path`.
+fn write_atomically_with(
+    path: &Path,
+    tag: u64,
+    fill: impl FnOnce(&mut File, &Path) -> Result<(), String>,
+) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -362,19 +460,17 @@ pub fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {
         }
     }
     let pid = std::process::id();
-    let hash = xxh3_64(bytes);
     let file_name = path
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("index.pyrx");
-    let tmp_name = format!(".{file_name}.tmp.{pid}.{hash:08x}");
+    let tmp_name = format!(".{file_name}.tmp.{pid}.{tag:08x}");
     let tmp_path = path.with_file_name(tmp_name);
 
     let write_res = (|| -> Result<(), String> {
         let mut f = File::create(&tmp_path)
             .map_err(|e| format!("Failed to create temp file '{}': {e}", tmp_path.display()))?;
-        f.write_all(bytes)
-            .map_err(|e| format!("Failed to write temp file '{}': {e}", tmp_path.display()))?;
+        fill(&mut f, &tmp_path)?;
         f.sync_all()
             .map_err(|e| format!("Failed to fsync temp file '{}': {e}", tmp_path.display()))?;
         drop(f);
