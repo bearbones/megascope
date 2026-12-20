@@ -1,6 +1,7 @@
 use crate::graph::ProgramIndex;
 use crate::model::*;
 use memmap2::Mmap;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, File, OpenOptions};
@@ -425,6 +426,18 @@ pub fn load_shards_json_file(path: &Path) -> Result<Vec<ModuleShard>, String> {
     parse_shards_json_str(&raw)
 }
 
+/// Loads every shard JSON file in `paths`, decoding the files concurrently, and returns their
+/// shards concatenated in `paths` order. Fails with the error of the first file that fails.
+pub fn load_shards_json_files(paths: &[PathBuf]) -> Result<Vec<ModuleShard>, String> {
+    let decoded: Vec<Result<Vec<ModuleShard>, String>> =
+        paths.par_iter().map(|p| load_shards_json_file(p)).collect();
+    let mut all_shards = Vec::new();
+    for shards in decoded {
+        all_shards.extend(shards?);
+    }
+    Ok(all_shards)
+}
+
 /// Parses either a single `ModuleShard` JSON object or a JSON array `[ModuleShard, ...]`.
 pub fn parse_shards_json_str(raw: &str) -> Result<Vec<ModuleShard>, String> {
     let trimmed = raw.trim();
@@ -804,6 +817,12 @@ pub fn deserialize_snapshot_sections(
     Ok(idx)
 }
 
+/// A decoded `merge_snapshots` input: shard JSON, or a snapshot's metadata and retained shards.
+enum MergeInput {
+    Shards(Vec<ModuleShard>),
+    Snapshot(SnapshotMeta, Vec<ModuleShard>),
+}
+
 /// Merges multiple `.pyrx`/`.mgsc` snapshot shards (or `.shard.json` files) into a single unified `ProgramIndex`
 /// with diamond-dependency deduplication and cross-module MRO/call-target linking.
 pub fn merge_snapshots(
@@ -819,27 +838,39 @@ pub fn merge_snapshots(
     let mut collapse_paths = Vec::new();
     let mut project_root = project_root_override.unwrap_or_default();
 
-    for p in input_paths {
-        if p.to_string_lossy().ends_with(".json") {
-            let shards = load_shards_json_file(p)?;
-            all_shards.extend(shards);
-            continue;
-        }
-        let snap = load_snapshot_sections(p, SectionSelection::SHARDS)?;
-        if project_root.is_empty() && !snap.meta.project_root.is_empty() {
-            project_root = snap.meta.project_root.clone();
-        }
-        for ep in snap.meta.configured_entry_points {
-            if !entry_points.contains(&ep) {
-                entry_points.push(ep);
+    // Inputs are decoded concurrently and folded in argument order, so neither the merged
+    // index nor the error reported for a bad input depends on scheduling.
+    let decoded: Vec<Result<MergeInput, String>> = input_paths
+        .par_iter()
+        .map(|p| {
+            if p.to_string_lossy().ends_with(".json") {
+                load_shards_json_file(p).map(MergeInput::Shards)
+            } else {
+                load_snapshot_sections(p, SectionSelection::SHARDS)
+                    .map(|snap| MergeInput::Snapshot(snap.meta, snap.shards))
+            }
+        })
+        .collect();
+    for input in decoded {
+        match input? {
+            MergeInput::Shards(shards) => all_shards.extend(shards),
+            MergeInput::Snapshot(meta, shards) => {
+                if project_root.is_empty() && !meta.project_root.is_empty() {
+                    project_root = meta.project_root;
+                }
+                for ep in meta.configured_entry_points {
+                    if !entry_points.contains(&ep) {
+                        entry_points.push(ep);
+                    }
+                }
+                for cp in meta.collapse_paths {
+                    if !collapse_paths.contains(&cp) {
+                        collapse_paths.push(cp);
+                    }
+                }
+                all_shards.extend(shards);
             }
         }
-        for cp in snap.meta.collapse_paths {
-            if !collapse_paths.contains(&cp) {
-                collapse_paths.push(cp);
-            }
-        }
-        all_shards.extend(snap.shards);
     }
 
     Ok(ProgramIndex::from_shards(

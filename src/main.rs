@@ -5,7 +5,7 @@ use megascope::query::{
     REGISTERED_TOOLS, execute_tool, find_tool_descriptor, format_tool_output, tool_sections,
 };
 use megascope::snapshot::{
-    SectionSelection, load_shards_json_file, load_snapshot_info, load_snapshot_sections,
+    SectionSelection, load_shards_json_files, load_snapshot_info, load_snapshot_sections,
     merge_snapshots, resolve_index_path, save_snapshot,
 };
 use serde_json::{Map, Value, json};
@@ -178,16 +178,13 @@ fn run_ingest(args: &[String]) -> ExitCode {
         return ExitCode::UsageError;
     }
     let out = output_path.unwrap_or_else(|| resolve_index_path(None, None));
-    let mut all_shards = Vec::new();
-    for sf in &shard_files {
-        match load_shards_json_file(sf) {
-            Ok(s) => all_shards.extend(s),
-            Err(e) => {
-                eprintln!("Error: {e}");
-                return ExitCode::IndexError;
-            }
+    let all_shards = match load_shards_json_files(&shard_files) {
+        Ok(shards) => shards,
+        Err(e) => {
+            eprintln!("Error: {e}");
+            return ExitCode::IndexError;
         }
-    }
+    };
     let index = ManuallyDrop::new(ProgramIndex::from_shards(
         all_shards,
         project_root,
