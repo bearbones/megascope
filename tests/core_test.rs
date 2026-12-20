@@ -1234,6 +1234,98 @@ fn test_ffi_invalid_args_and_panic_safety() {
 }
 
 #[test]
+fn test_parallel_input_decoding_is_order_and_thread_count_invariant() {
+    let dir = std::env::temp_dir().join(format!("megascope_par_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Four inputs: three snapshots (one sharing a module with another) and one shard JSON file.
+    let shard = |i: usize| {
+        let module = format!("mod_{i}");
+        let file = format!("{module}.py");
+        let mut s = make_empty_shard(&module, &file);
+        s.entities.push(make_entity(
+            &format!("{module}.f"),
+            "f",
+            &module,
+            &file,
+            EntityKind::Function,
+        ));
+        s
+    };
+    let mut inputs = Vec::new();
+    for (name, members) in [("a", vec![0, 1]), ("b", vec![1, 2]), ("c", vec![3])] {
+        let idx = ProgramIndex::from_shards(
+            members.into_iter().map(shard).collect(),
+            "/repo".to_string(),
+            vec![format!("mod_0:{name}")],
+            Vec::new(),
+        );
+        let path = dir.join(format!("{name}.mgsc"));
+        save_snapshot(&path, &idx).unwrap();
+        inputs.push(path);
+    }
+    let json_path = dir.join("extra.shard.json");
+    megascope::snapshot::save_shard_json(&json_path, &shard(4)).unwrap();
+    inputs.push(json_path.clone());
+
+    let merge_bytes = |paths: &[std::path::PathBuf], threads: usize| {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap();
+        let merged = pool.install(|| merge_snapshots(paths, None, &[])).unwrap();
+        serialize_snapshot(&merged).unwrap()
+    };
+    let expected = merge_bytes(&inputs, 1);
+    let merged = deserialize_snapshot(&expected).unwrap();
+    assert_eq!(merged.meta.modules.len(), 5);
+    assert_eq!(
+        merged.meta.configured_entry_points,
+        ["mod_0:a", "mod_0:b", "mod_0:c"]
+    );
+    let mut reversed = inputs.clone();
+    reversed.reverse();
+    for threads in [1, 2, 8] {
+        assert_eq!(merge_bytes(&inputs, threads), expected);
+        assert_eq!(merge_bytes(&reversed, threads), expected);
+    }
+
+    // Shard files are concatenated in argument order whatever order they finish decoding in.
+    let json_b = dir.join("b.shard.json");
+    megascope::snapshot::save_shard_json(&json_b, &shard(7)).unwrap();
+    let shards =
+        megascope::snapshot::load_shards_json_files(&[json_b.clone(), json_path.clone()]).unwrap();
+    assert_eq!(
+        shards
+            .iter()
+            .map(|s| s.module_name.as_str())
+            .collect::<Vec<_>>(),
+        ["mod_7", "mod_4"]
+    );
+
+    // The error reported is that of the first failing input in argument order.
+    let missing_1 = dir.join("missing_1.mgsc");
+    let missing_2 = dir.join("missing_2.shard.json");
+    let err = merge_snapshots(
+        &[
+            inputs[0].clone(),
+            missing_1.clone(),
+            inputs[1].clone(),
+            missing_2.clone(),
+        ],
+        None,
+        &[],
+    )
+    .unwrap_err();
+    assert!(err.contains("missing_1.mgsc"), "{err}");
+    let err =
+        megascope::snapshot::load_shards_json_files(&[json_b, missing_2, missing_1]).unwrap_err();
+    assert!(err.contains("missing_2.shard.json"), "{err}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn test_context_managers_and_guards_pagination() {
     let mut shard = make_empty_shard("mod_a", "mod_a.py");
     let fn_a = make_entity(
