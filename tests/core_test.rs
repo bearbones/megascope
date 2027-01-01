@@ -1821,6 +1821,23 @@ fn make_control_flow_shard() -> ModuleShard {
 }
 
 #[test]
+fn test_readme_query_table_matches_registry() {
+    let (_, table) = include_str!("../README.md")
+        .split_once("| Tool Verb |")
+        .expect("README query table");
+    let mut documented: Vec<_> = table
+        .lines()
+        .skip(2)
+        .take_while(|line| line.starts_with('|'))
+        .map(|line| line.split('|').nth(2).unwrap().trim().trim_matches('`'))
+        .collect();
+    let mut registered: Vec<_> = REGISTERED_TOOLS.iter().map(|tool| tool.cli_name).collect();
+    documented.sort_unstable();
+    registered.sort_unstable();
+    assert_eq!(documented, registered);
+}
+
+#[test]
 fn test_throw_propagation_limits_catches_from_one_caller_list() {
     let mut shard = make_control_flow_shard();
     let mut second = shard.raw_contexts[0].clone();

@@ -80,32 +80,53 @@ megascope diff --before base.mgsc --after head.mgsc --impact --pretty
 
 # Execute newline-delimited JSON (NDJSON) queries from stdin against one memory-mapped snapshot
 megascope batch --index .megascope/megascope.mgsc < queries.ndjson
+
+# List query names, descriptions and record keys
+megascope tools --pretty
 ```
 
 ### Query Tools (20 Verbs)
+
+Use `--index` to select a snapshot. Tool names accept hyphens or underscores. In batch requests, use a `tool` name and an `args` object with underscored keys, e.g. `{"tool":"get-call-paths","args":{"to":"app.work","max_depth":3}}`.
+
+`megascope --help` lists defaults and traversal bounds. For paged results, pass a positive `--limit` and a nonnegative `--offset`. When `hasMore` is true, use `nextOffset` for the next page. The counts-only mode of `analyze-dead-code` (`--limit 0`) omits `nextOffset`.
 
 | Category | Tool Verb | Description |
 | :--- | :--- | :--- |
 | **Call Graph** | `get-callers` | Direct callers of a function, method, or class (`--symbol` / `--usr`) |
 | | `get-callees` | Direct callees of a function, method, or module |
 | | `get-call-paths` | Bounded-BFS interprocedural call paths (`--from`, `--to`, `--max-depth`, `--max-paths`) |
-| | `get-call-hierarchy` | Class MRO/override hierarchy or caller/callee tree (`--direction`) |
-| **Imports & Includes** | `get-import-graph` | Cross-module import or `#include` dependency edges |
-| | `get-import-chains` | Shortest transitive import/include chains (`--from`, `--to`) |
+| | `get-call-hierarchy` | Class MRO and overrides or immediate callers and callees (`--name` / `--usr`) |
+| **Imports & Includes** | `get-import-graph` | Import/include edges, including type-checking imports (`--module`) |
+| | `get-import-chains` | Import chains to `--to`, optionally starting at `--from`. Use `--include-type-checking` to include type-only imports |
 | **Exceptions & Control Flow** | `query-throw-propagation` | Interprocedural exception/raise propagation and uncaught escape paths |
 | | `query-nearest-catches` | Nearest enclosing `try`/`catch`/`except` handlers on reverse call paths |
-| | `query-call-site-context` | Enclosing `try`, `with`/RAII, and conditional guard scopes at a call site |
-| | `query-all-path-contexts` | Aggregated `try`, lock/RAII, and guard contexts along paths between functions |
-| **Concurrency & Resources** | `query-async-hazards` | Paths from `async` functions to synchronous blocking operations |
+| **Concurrency & Resources** | `query-async-hazards` | Blocking calls from async functions and awaits under threading locks |
 | | `query-context-managers` | `with` / `async with` / C++ RAII lock and resource scopes (`--limit`, `--offset`) |
-| | `query-locks-held` | Interprocedural lock acquisition order and potential deadlocks |
-| | `query-same-lock` | Check whether two functions execute under a common lock guard |
 | | `query-guards` | Conditional guards (`#ifdef`, `TYPE_CHECKING`, feature flags) enclosing calls (`--limit`, `--offset`) |
 | | `list-channels` | Pub/sub channels, queues, and event buses |
-| | `query-channels-for-function` | Channel publish/subscribe sites reachable from a function |
+| | `query-channel` | Producer and consumer sites whose channel ID contains `--channel` |
+| | `query-channels-for-function` | Channel sites in the named function (`--name` / `--usr`) |
 | **Reachability & Impact** | `analyze-dead-code` | Whole-program entry-point reachability and dead-subgraph detection |
 | | `analyze-change-impact` | Transitive blast radius of changed symbols, files, or a `--patch-file` |
-| **Discovery** | `lookup-function` | Exact or prefix/substring symbol lookup (`--query`, `--limit`, `--offset`) |
+| **Discovery** | `search-functions` | Substring search of non-module entities (`--query`, `--limit`, `--offset`) |
+| | `lookup-function` | Metadata for one entity (`--name` / `--usr`) |
+| | `list-entry-points` | Discovered and configured entry points |
+| | `graph-summary` | Counts of modules, entities, calls, imports, contexts, schemas, channel sites and entry points |
+
+Compatibility aliases take the same arguments and return the same results as their registered tools.
+
+| Alias | Registered tool |
+| :--- | :--- |
+| `find-call-chain` | `get-call-paths` |
+| `get-class-hierarchy` | `get-call-hierarchy` |
+| `query-call-site-context`, `query-all-path-contexts` | `query-guards` |
+| `query-locks-held`, `query-raii-scopes-at-callsite`, `query-same-lock` | `query-context-managers` |
+| `query-exception-safety` | `query-throw-propagation` |
+| `explain-ordering` | `query-channel` |
+| `impact-of-change` | `analyze-change-impact` |
+| `get-function-details` | `lookup-function` |
+| `list-callback-sites`, `list-concurrency-entry-points` | `list-entry-points` |
 
 ---
 

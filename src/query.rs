@@ -39,140 +39,160 @@ pub const REGISTERED_TOOLS: &[ToolDescriptor] = &[
     ToolDescriptor {
         name: "get_callers",
         cli_name: "get-callers",
-        description: "Find direct callers of a function, method, or class across modules",
+        description: "Direct callers of --name or --usr in source order. --distinct groups by caller name. \
+            Defaults to --limit 200 and --offset 0.",
         records_key: Some("callers"),
         reads_control_flow: false,
     },
     ToolDescriptor {
         name: "get_callees",
         cli_name: "get-callees",
-        description: "Find direct callees of a function, method, or module initializer",
+        description: "Direct callees of --name or --usr in source order. --distinct groups by callee name. \
+            Defaults to --limit 200 and --offset 0.",
         records_key: Some("callees"),
         reads_control_flow: false,
     },
     ToolDescriptor {
         name: "get_call_paths",
         cli_name: "get-call-paths",
-        description: "Find interprocedural call paths between functions or toward a target",
+        description: "Paths to --to, optionally from --from, shortest first. Defaults to --max-depth 10 (1-64) \
+            and --max-paths 50 (1-1000). Truncation clears complete and exhaustive, including at \
+            4,000 expansions or the two-visit limit for intermediate callers.",
         records_key: Some("paths"),
         reads_control_flow: false,
     },
     ToolDescriptor {
         name: "get_call_hierarchy",
         cli_name: "get-call-hierarchy",
-        description: "Inspect class MRO/Protocol hierarchy or multi-hop caller/callee hierarchy",
+        description: "Show class MRO, derived classes and overrides, or immediate callers and callees \
+            for --name or --usr.",
         records_key: None,
         reads_control_flow: false,
     },
     ToolDescriptor {
         name: "get_import_graph",
         cli_name: "get-import-graph",
-        description: "Query cross-module import edges (runtime and TYPE_CHECKING)",
+        description: "Import edges in source order, including TYPE_CHECKING by default. --module matches \
+            either endpoint. Defaults to --limit 200 and --offset 0.",
         records_key: Some("imports"),
         reads_control_flow: false,
     },
     ToolDescriptor {
         name: "get_import_chains",
         cli_name: "get-import-chains",
-        description: "Find transitive import chains explaining why module A imports package B",
+        description: "Chains to --to or its submodules, optionally from --from. Use --include-type-checking \
+            for type-only edges. Defaults to --max-depth 15 (1-64) and --max-paths 50 (1-500). The \
+            path cap applies before sorting by length and start module. Truncation clears complete \
+            and exhaustive.",
         records_key: Some("chains"),
         reads_control_flow: false,
     },
     ToolDescriptor {
         name: "query_throw_propagation",
         cli_name: "query-throw-propagation",
-        description: "Trace interprocedural exception propagation and uncaught escape paths",
+        description: "Trace exceptions from --name or --usr up the caller graph. Defaults to --max-depth 10 \
+            (1-64) and --max-paths 50 (1-500). For indexed entities, complete means no traversal \
+            cutoff. The exhaustive flag also requires full module coverage.",
         records_key: Some("paths"),
         reads_control_flow: true,
     },
     ToolDescriptor {
         name: "query_nearest_catches",
         cli_name: "query-nearest-catches",
-        description: "Find nearest enclosing try/except handlers along caller chains",
+        description: "Handlers at the first try scopes reached along caller chains from --name or --usr, \
+            nearest first. Defaults to --max-depth 10 (1-64).",
         records_key: Some("catches"),
         reads_control_flow: true,
     },
     ToolDescriptor {
         name: "query_async_hazards",
         cli_name: "query-async-hazards",
-        description: "Find paths from async def coroutines to synchronous blocking calls or threading locks",
+        description: "Blocking calls from async roots or --name, then awaits under threading locks. Defaults \
+            to --max-depth 8 (1-32) for callers of blocking operations.",
         records_key: Some("hazards"),
         reads_control_flow: false,
     },
     ToolDescriptor {
         name: "query_context_managers",
         cli_name: "query-context-managers",
-        description: "Query active with/async with context managers, RAII guards, and lock acquisition order",
+        description: "Sites with context managers or RAII guards, optionally matching --name at either \
+            endpoint, plus all lock acquisitions. Defaults to --limit 200 and --offset 0 for sites.",
         records_key: Some("sites"),
         reads_control_flow: true,
     },
     ToolDescriptor {
         name: "query_guards",
         cli_name: "query-guards",
-        description: "Query conditional guards enclosing call sites",
+        description: "Conditional guards at call sites, optionally matching --name at either endpoint. \
+            Defaults to --limit 200 and --offset 0.",
         records_key: Some("sites"),
         reads_control_flow: true,
     },
     ToolDescriptor {
         name: "list_channels",
         cli_name: "list-channels",
-        description: "List all indexed producer/consumer channels, queues, and buses",
+        description: "Producer and consumer counts sorted by channel ID. Defaults to --limit 200 and --offset 0.",
         records_key: Some("channels"),
         reads_control_flow: false,
     },
     ToolDescriptor {
         name: "query_channel",
         cli_name: "query-channel",
-        description: "Query producers and consumers of a specific named channel",
+        description: "Producer and consumer sites whose channel ID contains --channel (case-sensitive).",
         records_key: Some("sites"),
         reads_control_flow: false,
     },
     ToolDescriptor {
         name: "query_channels_for_function",
         cli_name: "query-channels-for-function",
-        description: "Query all channels produced or consumed by a function",
+        description: "Channel sites in the function identified by --name or --usr.",
         records_key: Some("sites"),
         reads_control_flow: false,
     },
     ToolDescriptor {
         name: "analyze_dead_code",
         cli_name: "analyze-dead-code",
-        description: "Whole-program entry-point reachability analysis across modules, classes, and functions",
+        description: "Unreachable functions, methods and classes in qualified name order. Add a root with \
+            --entry-point. Defaults to --limit 500 (0 for counts only) and --offset 0.",
         records_key: Some("dead"),
         reads_control_flow: false,
     },
     ToolDescriptor {
         name: "analyze_change_impact",
         cli_name: "analyze-change-impact",
-        description: "Determine which entry points, tests, and callers are transitively affected by changes",
+        description: "Affected entities by distance then qualified name. Use --symbol, --file, --patch-file \
+            or --git-base on the CLI, or symbol, file or patch in JSON. Defaults to --max-depth 10 (1-64).",
         records_key: Some("affectedEntities"),
         reads_control_flow: false,
     },
     ToolDescriptor {
         name: "search_functions",
         cli_name: "search-functions",
-        description: "Search indexed entities by substring or pattern",
+        description: "Non-module entities matching --query by ASCII case-insensitive substring, in qualified \
+            name order. Omit --query to match all. Defaults to --limit 25 and --offset 0.",
         records_key: Some("matches"),
         reads_control_flow: false,
     },
     ToolDescriptor {
         name: "lookup_function",
         cli_name: "lookup-function",
-        description: "Look up detailed metadata for a function, method, class, or module",
+        description: "Look up metadata for one function, method, class or module by --name or --usr.",
         records_key: None,
         reads_control_flow: false,
     },
     ToolDescriptor {
         name: "list_entry_points",
         cli_name: "list-entry-points",
-        description: "List all discovered and configured program entry points",
+        description: "Discovered and configured entry points in qualified name order. Defaults to --limit 200 \
+            and --offset 0.",
         records_key: Some("entryPoints"),
         reads_control_flow: false,
     },
     ToolDescriptor {
         name: "graph_summary",
         cli_name: "graph-summary",
-        description: "Return whole-program entity, call, and import graph summary statistics",
+        description: "Counts of modules, entities, callables, classes, calls, imports, contexts, schemas, \
+            channel sites and entry points.",
         records_key: None,
         reads_control_flow: true,
     },
