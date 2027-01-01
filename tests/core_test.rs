@@ -80,6 +80,35 @@ fn make_empty_shard(module_name: &str, file: &str) -> ModuleShard {
 }
 
 #[test]
+fn test_diamond_dedup_requires_matching_module_and_file() {
+    let shared = make_empty_shard("core", "src/core.cpp");
+    let same_module = make_empty_shard("core", "lib/core.cpp");
+    let same_file = make_empty_shard("plugin", "src/core.cpp");
+
+    // Only the shared translation unit arrived through both branches of the diamond.
+    let index = ProgramIndex::from_shards(
+        vec![
+            shared.clone(),
+            same_module.clone(),
+            same_file.clone(),
+            shared.clone(),
+        ],
+        "/repo".into(),
+        vec![],
+        vec![],
+    );
+    assert_eq!(index.shards.len(), 3);
+    for shard in [shared, same_module, same_file] {
+        assert!(
+            index.shards.contains(&shard),
+            "lost {} in {}",
+            shard.module_name,
+            shard.file
+        );
+    }
+}
+
+#[test]
 fn test_deterministic_linking_and_function_pointer_returns() {
     let mut s1 = make_empty_shard("core", "src/core.cpp");
     let mut main_fn = make_entity(
