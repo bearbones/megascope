@@ -469,6 +469,28 @@ fn hier_call(caller: &str, callee: &str, line: u32, kind: CallEdgeKind) -> CallE
     }
 }
 
+fn hier_class(name: &str) -> EntityNode {
+    make_entity(
+        &format!("hier.{name}"),
+        name,
+        "hier",
+        "hier.py",
+        EntityKind::Class,
+    )
+}
+
+fn hier_method(class: &str, name: &str) -> EntityNode {
+    let mut method = make_entity(
+        &format!("hier.{class}.{name}"),
+        name,
+        "hier",
+        "hier.py",
+        EntityKind::Method,
+    );
+    method.enclosing_class = Some(format!("hier.{class}"));
+    method
+}
+
 /// `main -> Base.run`, `helper -> Mid.run`, `orphan -> helper`, with `Leaf(Mid(Base))` each
 /// overriding `run`, and `main` invoking the result of a factory that returns two handlers.
 fn make_hierarchy_index() -> ProgramIndex {
@@ -479,19 +501,10 @@ fn make_hierarchy_index() -> ProgramIndex {
     };
     let mut classes = Vec::new();
     for (cls, base) in [("Base", None), ("Mid", Some("Base")), ("Leaf", Some("Mid"))] {
-        let cls_qname = format!("hier.{cls}");
-        let mut class_ent = make_entity(&cls_qname, cls, "hier", "hier.py", EntityKind::Class);
+        let mut class_ent = hier_class(cls);
         class_ent.bases = base.iter().map(|b| format!("hier.{b}")).collect();
-        let mut run = make_entity(
-            &format!("{cls_qname}.run"),
-            "run",
-            "hier",
-            "hier.py",
-            EntityKind::Method,
-        );
-        run.enclosing_class = Some(cls_qname);
         classes.push(class_ent);
-        classes.push(run);
+        classes.push(hier_method(cls, "run"));
     }
     let mut main_fn = function("hier.main");
     main_fn.is_entry_point = true;
@@ -605,6 +618,31 @@ fn assert_effective_edges_match_reference(index: &ProgramIndex) {
             index.effective_callees(name)
         );
     }
+}
+
+#[test]
+fn test_structural_protocol_requires_every_method() {
+    let mut shard = make_empty_shard("hier", "hier.py");
+    let mut stream = hier_class("Stream");
+    stream.is_protocol = true;
+    shard.entities = vec![
+        stream,
+        hier_method("Stream", "read"),
+        hier_method("Stream", "write"),
+        hier_class("Reader"),
+        hier_method("Reader", "read"),
+        hier_class("Buffer"),
+        hier_method("Buffer", "read"),
+        hier_method("Buffer", "write"),
+    ];
+
+    let index = ProgramIndex::from_shards(vec![shard], "/repo".into(), vec![], vec![]);
+    // Reader shares the method being dispatched but lacks Stream.write.
+    assert_eq!(index.subclasses["hier.Stream"], ["hier.Buffer"]);
+    assert_eq!(
+        index.method_overrides["hier.Stream.read"],
+        ["hier.Buffer.read"]
+    );
 }
 
 #[test]
