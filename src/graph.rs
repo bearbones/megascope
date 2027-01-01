@@ -850,7 +850,7 @@ impl ProgramIndex {
     pub fn is_suppressed(&self, file: &str, line: u32, check_name: &str) -> bool {
         if let Some(supps) = self.suppressions_by_file.get(file) {
             for s in supps {
-                if s.line == line || s.line + 1 == line {
+                if s.line == line || s.line.checked_add(1) == Some(line) {
                     if s.checks.is_empty() || s.checks.iter().any(|c| c == check_name || c == "all")
                     {
                         return true;
