@@ -1165,6 +1165,26 @@ fn test_deferred_call_resolves_returned_import_alias() {
 }
 
 #[test]
+fn test_collapse_paths_preserves_calls_to_unindexed_targets() {
+    let file = "vendor/app.py";
+    let mut app = make_empty_shard("app", file);
+    app.entities = vec![
+        make_entity("app.poll", "poll", "app", file, EntityKind::Function),
+        make_entity("app.check", "check", "app", file, EntityKind::Function),
+    ];
+    app.raw_calls = vec![
+        link_call("app.poll", "app.check", file, 4, 0),
+        link_call("app.poll", "time.sleep", file, 5, 1),
+    ];
+
+    // Only app.check has a definition inside the collapsed directory.
+    let index = ProgramIndex::from_shards(vec![app], "/repo".into(), vec![], vec!["vendor".into()]);
+    let callees = index.effective_callees("app.poll");
+    assert_eq!(callees.len(), 1);
+    assert_eq!(callees[0].callee, "time.sleep");
+}
+
+#[test]
 fn test_linking_resolution_rules() {
     let method = |cls: &str, name: &str, module: &str, file: &str| {
         let mut m = make_entity(
