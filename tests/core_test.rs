@@ -2416,3 +2416,92 @@ fn test_entry_point_method_marks_enclosing_class_and_bases_reachable() {
         .collect();
     assert_eq!(dead_names, ["tests.test_suite.UnusedHelper"]);
 }
+
+#[test]
+fn test_import_chains_reports_incomplete_only_when_max_depth_drops_unfollowed_imports() {
+    let import_edge =
+        |from: &str, to: &str, file: &str, line: u32, type_checking: bool| ImportEdge {
+            importer_module: from.to_string(),
+            enclosing_entity: format!("{from}.<module>"),
+            target_module: to.to_string(),
+            imported_symbol: None,
+            alias: None,
+            file: file.to_string(),
+            line,
+            column: 1,
+            byte_start: 0,
+            byte_end: 10,
+            is_type_checking: type_checking,
+            is_lazy: false,
+            is_relative: false,
+            level: 0,
+        };
+
+    let mut sa = make_empty_shard("mod_a", "mod_a.py");
+    let mut sb = make_empty_shard("mod_b", "mod_b.py");
+    let sc = make_empty_shard("mod_c", "mod_c.py");
+    let mut sd = make_empty_shard("mod_d", "mod_d.py");
+    let mut se = make_empty_shard("mod_e", "mod_e.py");
+
+    // `mod_a -> mod_b -> mod_c` (plus direct `mod_a -> mod_c`), while `mod_b` also has a
+    // TYPE_CHECKING-only edge; separately `mod_d <-> mod_e` forms a closed 2-cycle.
+    sa.imports = vec![
+        import_edge("mod_a", "mod_b", "mod_a.py", 1, false),
+        import_edge("mod_a", "mod_c", "mod_a.py", 2, false),
+    ];
+    sb.imports = vec![
+        import_edge("mod_b", "mod_c", "mod_b.py", 1, false),
+        import_edge("mod_b", "typing_only", "mod_b.py", 2, true),
+    ];
+    sd.imports = vec![import_edge("mod_d", "mod_e", "mod_d.py", 1, false)];
+    se.imports = vec![
+        import_edge("mod_e", "mod_d", "mod_e.py", 1, false),
+        import_edge("mod_e", "typing_only", "mod_e.py", 2, true),
+    ];
+
+    let idx = ProgramIndex::from_shards(
+        vec![sa, sb, sc, sd, se],
+        "/repo".to_string(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let run = |args: Value| {
+        execute_tool(
+            "get-import-chains",
+            args.as_object().unwrap(),
+            &idx,
+            IndexFreshness::Baked,
+        )
+        .0
+    };
+
+    // At max_depth = 1, `mod_a -> mod_c` is found, but `mod_b -> mod_c` is left unfollowed.
+    let shallow = run(json!({"from": "mod_a", "to": "mod_c", "max_depth": 1}));
+    assert_eq!(shallow["chainCount"], 1);
+    assert_eq!(shallow["complete"], false);
+    assert_eq!(shallow["exhaustive"], false);
+
+    // At max_depth = 2, `mod_c` has no outgoing imports, so nothing was left unfollowed.
+    let full = run(json!({"from": "mod_a", "to": "mod_c", "max_depth": 2}));
+    assert_eq!(full["chainCount"], 2);
+    assert_eq!(full["complete"], true);
+    assert_eq!(full["exhaustive"], true);
+
+    // At max_depth = 1 from `mod_d`, `mod_e`'s only runtime import returns to already-visited
+    // `mod_d` (and its TYPE_CHECKING import is excluded), so nothing was dropped.
+    let closed_cycle = run(json!({"from": "mod_d", "to": "mod_c", "max_depth": 1}));
+    assert_eq!(closed_cycle["chainCount"], 0);
+    assert_eq!(closed_cycle["complete"], true);
+    assert_eq!(closed_cycle["exhaustive"], true);
+
+    // Enabling `include_type_checking` makes `mod_e -> typing_only` an unfollowed import at depth 1.
+    let with_tc = run(json!({
+        "from": "mod_d",
+        "to": "mod_c",
+        "max_depth": 1,
+        "include_type_checking": true
+    }));
+    assert_eq!(with_tc["chainCount"], 0);
+    assert_eq!(with_tc["complete"], false);
+    assert_eq!(with_tc["exhaustive"], false);
+}
