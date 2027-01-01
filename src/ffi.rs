@@ -10,6 +10,8 @@
 //!
 //! The safe Rust signatures do not enforce these requirements.
 
+#![deny(clippy::cast_possible_truncation)]
+
 use crate::diff::compute_semantic_diff;
 use crate::graph::ProgramIndex;
 use crate::model::{ExitCode, IndexFreshness, IndexScope};
@@ -392,10 +394,13 @@ pub extern "C" fn megascope_run_verb_json(
                 .get("impact")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            // Impact visits each name once, so no path can exceed the
+            // number of nodes addressable on this target.
             let max_depth = args_map
                 .get("max_depth")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(10) as usize;
+                .map(|depth| usize::try_from(depth).unwrap_or(usize::MAX))
+                .unwrap_or(10);
             let report = compute_semantic_diff(&before_idx, &after_idx, with_impact, max_depth);
             let scope = IndexScope::from_meta(&after_idx.meta, IndexFreshness::Unchecked);
             let mut payload = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
