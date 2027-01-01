@@ -646,6 +646,43 @@ fn test_structural_protocol_requires_every_method() {
 }
 
 #[test]
+fn test_super_uses_first_definition_in_diamond_mro() {
+    let mut shard = make_empty_shard("hier", "hier.py");
+    let mut left = hier_class("Left");
+    let mut right = hier_class("Right");
+    left.bases = vec!["hier.Root".into()];
+    right.bases = vec!["hier.Root".into()];
+    let mut leaf = hier_class("Leaf");
+    // The base declaration order differs from alphabetical order.
+    leaf.bases = vec!["hier.Right".into(), "hier.Left".into()];
+    shard.entities = vec![
+        hier_class("Root"),
+        hier_method("Root", "run"),
+        left,
+        hier_method("Left", "run"),
+        right,
+        hier_method("Right", "run"),
+        leaf,
+        hier_method("Leaf", "run"),
+    ];
+    shard.raw_calls.push(hier_call(
+        "hier.Leaf.run",
+        "super(hier.Leaf).run",
+        5,
+        CallEdgeKind::SuperCall,
+    ));
+
+    let index = ProgramIndex::from_shards(vec![shard], "/repo".into(), vec![], vec![]);
+    let leaf = &index.entities[index.entity_by_qname["hier.Leaf"]];
+    assert_eq!(
+        leaf.mro,
+        ["hier.Leaf", "hier.Right", "hier.Left", "hier.Root"]
+    );
+    assert_eq!(index.calls.len(), 1);
+    assert_eq!(index.calls[0].callee, "hier.Right.run");
+}
+
+#[test]
 fn test_effective_edges_use_inverse_dispatch_tables() {
     let idx = make_hierarchy_index();
     assert_eq!(
