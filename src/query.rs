@@ -1,3 +1,5 @@
+#![deny(clippy::cast_possible_truncation)]
+
 use crate::diff::analyze_change_impact;
 use crate::graph::{EffectiveEdge, ProgramIndex};
 use crate::model::*;
@@ -646,13 +648,14 @@ impl EditDistance {
 // ---------------------------------------------------------------------------
 
 struct PageWindow {
-    limit: usize,
-    offset: usize,
+    // Echo the validated request even when it exceeds the target's address space.
+    limit: i64,
+    offset: i64,
 }
 
 fn parse_page(
     args: &Map<String, Value>,
-    default_limit: usize,
+    default_limit: i64,
     allow_zero_limit: bool,
 ) -> Result<PageWindow, Value> {
     let limit = match args.get("limit") {
@@ -664,11 +667,11 @@ fn parse_page(
             if n < 0 || (n == 0 && !allow_zero_limit) {
                 return Err(usage_error("Parameter 'limit' must be >= 1"));
             }
-            n as usize
+            n
         }
     };
     let offset = match args.get("offset") {
-        None => 0usize,
+        None => 0,
         Some(v) => {
             let Some(n) = v.as_i64().or_else(|| v.as_str()?.parse::<i64>().ok()) else {
                 return Err(usage_error("Parameter 'offset' must be an integer"));
@@ -676,7 +679,7 @@ fn parse_page(
             if n < 0 {
                 return Err(usage_error("Parameter 'offset' must be >= 0"));
             }
-            n as usize
+            n
         }
     };
     Ok(PageWindow { limit, offset })
@@ -689,24 +692,23 @@ fn page_range(
     page: &PageWindow,
     out_obj: &mut Map<String, Value>,
 ) -> std::ops::Range<usize> {
-    let range = if page.limit == 0 || page.offset >= total {
-        0..0
-    } else {
-        page.offset..(page.offset + page.limit).min(total)
-    };
-    let returned = range.len();
-    let truncated = page.offset + returned < total;
+    // Only the slice indices need to fit usize. A request beyond the last
+    // record starts at the end, and a very large limit takes the entire tail.
+    let start = usize::try_from(page.offset).unwrap_or(total).min(total);
+    let limit = usize::try_from(page.limit).unwrap_or(total);
+    let end = start.saturating_add(limit).min(total);
+    let truncated = end < total;
 
     out_obj.insert("total".to_string(), json!(total));
     out_obj.insert("offset".to_string(), json!(page.offset));
     out_obj.insert("limit".to_string(), json!(page.limit));
-    out_obj.insert("returned".to_string(), json!(returned));
+    out_obj.insert("returned".to_string(), json!(end - start));
     out_obj.insert("truncated".to_string(), json!(truncated));
     out_obj.insert("hasMore".to_string(), json!(truncated));
     if truncated && page.limit > 0 {
-        out_obj.insert("nextOffset".to_string(), json!(page.offset + returned));
+        out_obj.insert("nextOffset".to_string(), json!(end));
     }
-    range
+    start..end
 }
 
 fn get_bool_arg(args: &Map<String, Value>, key: &str, default: bool) -> bool {
@@ -721,7 +723,7 @@ fn get_usize_arg(args: &Map<String, Value>, key: &str, default: usize, max_val: 
     match args.get(key) {
         Some(Value::Number(n)) => n
             .as_u64()
-            .map(|x| (x as usize).clamp(1, max_val))
+            .map(|x| usize::try_from(x).unwrap_or(max_val).clamp(1, max_val))
             .unwrap_or(default),
         Some(Value::String(s)) => s
             .parse::<usize>()
