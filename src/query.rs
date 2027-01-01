@@ -979,19 +979,40 @@ fn tool_get_call_paths(args: &Map<String, Value>, index: &ProgramIndex) -> Value
             }
             continue;
         }
-        for edge in callers {
-            let caller = edge.edge.caller.as_str();
-            let mut on_path = caller == to_qname;
+        let on_current_path = |candidate: &str, tail: Option<usize>, hops: &[Hop]| -> bool {
+            if candidate == to_qname {
+                return true;
+            }
             let mut at = tail;
-            while let (false, Some(h)) = (on_path, at) {
-                on_path = hops[h].edge.edge.caller == caller;
+            while let Some(h) = at {
+                if hops[h].edge.edge.caller == candidate {
+                    return true;
+                }
                 at = hops[h].parent;
             }
-            if on_path {
+            false
+        };
+        for edge in callers {
+            let caller = edge.edge.caller.as_str();
+            if on_current_path(caller, tail, &hops) {
                 continue;
             }
             let vc = visit_counts.entry(caller).or_insert(0);
             if *vc >= 2 && from_qname != Some(caller) {
+                let next_callers = index.effective_caller_edges(caller);
+                let would_match = from_qname.is_none()
+                    && (next_callers.is_empty()
+                        || index
+                            .entity_by_qname
+                            .get(caller)
+                            .is_some_and(|&i| index.entities[i].is_entry_point));
+                let has_unvisited_hop = next_callers.iter().any(|ne| {
+                    let nc = ne.edge.caller.as_str();
+                    nc != caller && !on_current_path(nc, tail, &hops)
+                });
+                if would_match || has_unvisited_hop {
+                    truncated = true;
+                }
                 continue;
             }
             *vc += 1;

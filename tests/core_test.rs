@@ -2505,3 +2505,116 @@ fn test_import_chains_reports_incomplete_only_when_max_depth_drops_unfollowed_im
     assert_eq!(with_tc["complete"], false);
     assert_eq!(with_tc["exhaustive"], false);
 }
+
+#[test]
+fn test_call_paths_reports_incomplete_only_when_visit_limit_drops_expandable_caller() {
+    let build_index = |edges: &[(&str, &str, u32)], names: &[&str]| {
+        let mut shard = make_empty_shard("hier", "hier.py");
+        shard.entities = names
+            .iter()
+            .map(|n| {
+                make_entity(
+                    &format!("hier.{n}"),
+                    n,
+                    "hier",
+                    "hier.py",
+                    EntityKind::Function,
+                )
+            })
+            .collect();
+        shard.raw_calls = edges
+            .iter()
+            .map(|(caller, callee, line)| {
+                hier_call(
+                    &format!("hier.{caller}"),
+                    &format!("hier.{callee}"),
+                    *line,
+                    CallEdgeKind::Direct,
+                )
+            })
+            .collect();
+        ProgramIndex::from_shards(vec![shard], "/repo".to_string(), Vec::new(), Vec::new())
+    };
+
+    // 1. 3-branch diamond: `start -> mid -> {c1, c2, c3} -> target`.
+    // The 2-visit cap on `mid` keeps 2 paths and must mark `complete`/`exhaustive` false.
+    let diamond = build_index(
+        &[
+            ("start", "mid", 10),
+            ("mid", "c1", 20),
+            ("mid", "c2", 21),
+            ("mid", "c3", 22),
+            ("c1", "target", 30),
+            ("c2", "target", 31),
+            ("c3", "target", 32),
+        ],
+        &["start", "mid", "c1", "c2", "c3", "target"],
+    );
+    let (bounded, code) = execute_tool(
+        "get-call-paths",
+        json!({"from": "hier.start", "to": "hier.target"})
+            .as_object()
+            .unwrap(),
+        &diamond,
+        IndexFreshness::Baked,
+    );
+    assert_eq!(code, ExitCode::Success);
+    assert_eq!(bounded["pathCount"], 2);
+    assert_eq!(bounded["complete"], false);
+    assert_eq!(bounded["exhaustive"], false);
+
+    // Without `--from`, a root caller (`root`) with 3 paths to `target` also loses its 3rd path.
+    let root_diamond = build_index(
+        &[
+            ("root", "c1", 20),
+            ("root", "c2", 21),
+            ("root", "c3", 22),
+            ("c1", "target", 30),
+            ("c2", "target", 31),
+            ("c3", "target", 32),
+        ],
+        &["root", "c1", "c2", "c3", "target"],
+    );
+    let (unanchored, code) = execute_tool(
+        "get-call-paths",
+        json!({"to": "hier.target"}).as_object().unwrap(),
+        &root_diamond,
+        IndexFreshness::Baked,
+    );
+    assert_eq!(code, ExitCode::Success);
+    assert_eq!(unanchored["pathCount"], 2);
+    assert_eq!(unanchored["complete"], false);
+    assert_eq!(unanchored["exhaustive"], false);
+
+    // 2. Nothing dropped: `mid` reaches `*vc == 2` via `c1` and `c2`, and its 3rd encounter is
+    // either already on the current path (`mid -> c1 -> mid`) or `dead_hub` (`!= start`) whose
+    // only caller `target` is already on the current path.
+    let closed = build_index(
+        &[
+            ("start", "mid", 10),
+            ("mid", "c1", 20),
+            ("mid", "c2", 21),
+            ("c1", "target", 30),
+            ("c2", "target", 31),
+            ("c1", "mid", 32),
+            ("target", "dead_hub", 40),
+            ("dead_hub", "c1", 41),
+            ("dead_hub", "c2", 42),
+            ("dead_hub", "d3", 43),
+            ("d3", "target", 44),
+        ],
+        &["start", "mid", "c1", "c2", "dead_hub", "d3", "target"],
+    );
+    let (exact, code) = execute_tool(
+        "get-call-paths",
+        json!({"from": "hier.start", "to": "hier.target"})
+            .as_object()
+            .unwrap(),
+        &closed,
+        IndexFreshness::Baked,
+    );
+    assert_eq!(code, ExitCode::Success);
+    assert_eq!(exact["pathCount"], 2);
+    assert_eq!(exact["complete"], true);
+    assert_eq!(exact["exhaustive"], true);
+}
