@@ -30,6 +30,7 @@ globset = "0.4"
 regex = "1.11"
 
 [lints.clippy]
+perf = { level = "deny", priority = -1 }
 collapsible_if = "allow"
 not_unsafe_ptr_arg_deref = "allow"
 undocumented_unsafe_blocks = "deny"
