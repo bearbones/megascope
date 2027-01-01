@@ -61,33 +61,38 @@ LIFECYCLE COMMANDS:
     merge       Merge multiple binary snapshot shards with diamond-dependency deduplication
     info        Inspect snapshot header counts, bake ID, and per-module parse status
     dump        Dump decoded snapshot sections as JSON
-    diff        Compute semantic diff and transitive impact between two snapshots
+    diff        Compare --before and --after snapshots. Add --impact for change impact
     batch       Execute newline-delimited JSON (NDJSON) queries from stdin against one mmap
     tools       List all registered megascope query tools
 
-QUERY TOOLS:
-    get-callers                  Find direct callers of a function, method, or class
-    get-callees                  Find direct callees of a function, method, or module
-    get-call-paths               Find interprocedural call paths between functions
-    get-call-hierarchy           Inspect class MRO/override hierarchy or caller/callee tree
-    get-import-graph             Query cross-module import/dependency edges
-    get-import-chains            Find transitive import chains between modules
-    query-throw-propagation      Trace interprocedural exception propagation and escape paths
-    query-nearest-catches        Find nearest enclosing try/catch handlers along caller chains
-    query-async-hazards          Find paths from async coroutines to blocking calls or locks
-    query-context-managers       Query active context managers / RAII guards and lock order
-    query-guards                 Query conditional guards enclosing call sites
-    list-channels                List all indexed producer/consumer channels
-    query-channel                Query producers and consumers of a named channel
-    query-channels-for-function  Query all channels produced or consumed by a function
-    analyze-dead-code            Whole-program entry-point reachability analysis
-    analyze-change-impact        Compute transitive blast radius of changed symbols/files/diffs
-    search-functions             Search indexed entities by substring or pattern
-    lookup-function              Look up detailed metadata for an entity
-    list-entry-points            List all discovered and configured entry points
-    graph-summary                Return whole-program entity, call, and import statistics",
+QUERY OPTIONS:
+    --index PATH    Select a snapshot
+    --format FORMAT Use json (default), ndjson or tsv
+    --pretty        Indent JSON output
+
+    Paged tools accept a positive --limit and a nonnegative --offset.
+    Only analyze-dead-code accepts --limit 0. Depth and path counts are
+    clamped to the ranges shown below.
+
+QUERY TOOLS:",
         megascope::VERSION
     );
+    let mut line = String::with_capacity(80);
+    for tool in REGISTERED_TOOLS {
+        println!("    {}", tool.cli_name);
+        line.clear();
+        for word in tool.description.split_whitespace() {
+            if line.len() + 1 + word.len() > 72 {
+                println!("        {line}");
+                line.clear();
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        println!("        {line}");
+    }
 }
 
 fn run_tools(args: &[String]) -> ExitCode {
