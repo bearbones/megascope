@@ -2171,3 +2171,88 @@ fn test_ffi_invalid_utf8_arguments_report_usage_error() {
     assert!(out_ptr.is_null());
     assert!(take_cstr(err_ptr).contains("Invalid UTF-8"));
 }
+
+#[test]
+fn test_module_alias_receiver_and_super_alias_resolution() {
+    let method = |cls: &str, name: &str, module: &str, file: &str| {
+        let mut m = make_entity(
+            &format!("{cls}.{name}"),
+            name,
+            module,
+            file,
+            EntityKind::Method,
+        );
+        m.enclosing_class = Some(cls.to_string());
+        m
+    };
+
+    let mut lib = make_empty_shard("pkg.lib", "pkg/lib.py");
+    let base = make_entity(
+        "pkg.lib.Base",
+        "Base",
+        "pkg.lib",
+        "pkg/lib.py",
+        EntityKind::Class,
+    );
+    let mut sub = make_entity(
+        "pkg.lib.Sub",
+        "Sub",
+        "pkg.lib",
+        "pkg/lib.py",
+        EntityKind::Class,
+    );
+    sub.bases = vec!["pkg.lib.Base".to_string()];
+    lib.entities = vec![
+        base,
+        method("pkg.lib.Base", "run", "pkg.lib", "pkg/lib.py"),
+        method("pkg.lib.Base", "stop", "pkg.lib", "pkg/lib.py"),
+        sub,
+        method("pkg.lib.Sub", "run", "pkg.lib", "pkg/lib.py"),
+    ];
+
+    let mut app = make_empty_shard("pkg.app", "pkg/app.py");
+    app.entities = vec![make_entity(
+        "pkg.app.main",
+        "main",
+        "pkg.app",
+        "pkg/app.py",
+        EntityKind::Function,
+    )];
+    // `import pkg.lib as L` and `from pkg.lib import Sub as AliasSub`
+    app.import_bindings
+        .insert("L".to_string(), ("pkg.lib".to_string(), None));
+    app.import_bindings.insert(
+        "AliasSub".to_string(),
+        ("pkg.lib".to_string(), Some("Sub".to_string())),
+    );
+    app.raw_calls = vec![
+        // Direct method on class reached through module alias (`L.Base.run`)
+        link_call("pkg.app.main", "pkg.app.L.Base.run", "pkg/app.py", 10, 0),
+        // Inherited method on subclass reached through module alias (`L.Sub.stop` -> `pkg.lib.Base.stop`)
+        link_call("pkg.app.main", "pkg.app.L.Sub.stop", "pkg/app.py", 11, 1),
+        // `super(AliasSub, self).run()` using an imported class alias
+        link_call(
+            "pkg.app.main",
+            "super(pkg.app.AliasSub).run",
+            "pkg/app.py",
+            12,
+            2,
+        ),
+    ];
+
+    let idx =
+        ProgramIndex::from_shards(vec![lib, app], "/repo".to_string(), Vec::new(), Vec::new());
+    let targets: Vec<(&str, u32)> = idx
+        .calls
+        .iter()
+        .map(|c| (c.callee.as_str(), c.line))
+        .collect();
+    assert_eq!(
+        targets,
+        [
+            ("pkg.lib.Base.run", 10),
+            ("pkg.lib.Base.stop", 11),
+            ("pkg.lib.Base.run", 12),
+        ]
+    );
+}
