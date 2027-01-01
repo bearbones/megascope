@@ -221,7 +221,7 @@ pub fn parse_unified_diff(patch: &str) -> BTreeMap<String, Vec<(u32, u32)>> {
                     let end = if count == 0 {
                         start
                     } else {
-                        start + count.saturating_sub(1)
+                        start.saturating_add(count.saturating_sub(1))
                     };
                     result.entry(file.clone()).or_default().push((start, end));
                 }

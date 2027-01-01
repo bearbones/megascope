@@ -1836,3 +1836,40 @@ fn test_inline_suppression_at_u32_max_does_not_overflow_or_wrap() {
     assert!(!decoded.is_suppressed("mod_a.py", 0, "dead-code"));
     assert!(!decoded.is_suppressed("mod_a.py", 1, "dead-code"));
 }
+
+#[test]
+fn test_unified_diff_extreme_hunk_offset_saturates_without_overflow() {
+    let patch = "\
+--- a/mod_a.py
++++ b/mod_a.py
+@@ -1,1 +4294967295,2 @@
+-old
++new
+";
+    let ranges = megascope::diff::parse_unified_diff(patch);
+    assert_eq!(ranges["mod_a.py"], [(u32::MAX, u32::MAX)]);
+
+    let mut shard = make_empty_shard("mod_a", "mod_a.py");
+    let mut fn_tail = make_entity(
+        "mod_a.tail",
+        "tail",
+        "mod_a",
+        "mod_a.py",
+        EntityKind::Function,
+    );
+    fn_tail.line = u32::MAX - 1;
+    fn_tail.end_line = u32::MAX;
+    shard.entities.push(fn_tail);
+    let idx = ProgramIndex::from_shards(vec![shard], "/repo".to_string(), Vec::new(), Vec::new());
+
+    let args = json!({"patch": patch});
+    let (resp, code) = execute_tool(
+        "analyze-change-impact",
+        args.as_object().unwrap(),
+        &idx,
+        IndexFreshness::Baked,
+    );
+    assert_eq!(code, ExitCode::Success);
+    assert_eq!(resp["affectedCount"], 1);
+    assert_eq!(resp["affectedEntities"][0]["qualifiedName"], "mod_a.tail");
+}
