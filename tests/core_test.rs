@@ -1112,6 +1112,25 @@ fn link_call(caller: &str, callee: &str, file: &str, line: u32, context_id: u32)
 }
 
 #[test]
+fn test_virtual_dispatch_from_explicit_base_method_usr() {
+    let mut app = make_empty_shard("app", "app.cpp");
+    let base = make_entity("Base::run", "run", "app", "app.cpp", EntityKind::Method);
+    let mut derived = make_entity("Derived::run", "run", "app", "app.cpp", EntityKind::Method);
+    // The frontend supplied the overridden method's USR without a class hierarchy.
+    derived.bases.push(base.usr.clone());
+    app.entities = vec![base, derived];
+    let mut call = link_call("main", "Base::run", "app.cpp", 5, 0);
+    call.kind = CallEdgeKind::DynamicDispatch;
+    app.raw_calls.push(call);
+
+    let index = ProgramIndex::from_shards(vec![app], "/repo".into(), vec![], vec![]);
+    let callers = index.effective_callers("Derived::run");
+    assert_eq!(callers.len(), 1);
+    assert_eq!(callers[0].caller, "main");
+    assert_eq!(callers[0].kind, CallEdgeKind::DynamicDispatch);
+}
+
+#[test]
 fn test_linking_resolution_rules() {
     let method = |cls: &str, name: &str, module: &str, file: &str| {
         let mut m = make_entity(
