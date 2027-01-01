@@ -1975,6 +1975,9 @@ fn reachable_entity_flags(index: &ProgramIndex, extra_entry_points: &[String]) -
         {
             reach.mark_name(&ent.qualified_name);
             reach.mark_module_init(&ent.module);
+            if let Some(cls) = &ent.enclosing_class {
+                reach.mark_name(cls);
+            }
         }
     }
 

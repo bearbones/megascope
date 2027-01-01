@@ -2353,3 +2353,66 @@ fn test_inherited_protocol_and_transitive_virtual_method_overrides() {
             .any(|e| e.callee == "Leaf::run" && e.kind == CallEdgeKind::DynamicDispatch)
     );
 }
+
+#[test]
+fn test_entry_point_method_marks_enclosing_class_and_bases_reachable() {
+    let mut shard = make_empty_shard("tests.test_suite", "tests/test_suite.py");
+    let base_cls = make_entity(
+        "tests.test_suite.BaseCase",
+        "BaseCase",
+        "tests.test_suite",
+        "tests/test_suite.py",
+        EntityKind::Class,
+    );
+    let mut suite_cls = make_entity(
+        "tests.test_suite.TestAuth",
+        "TestAuth",
+        "tests.test_suite",
+        "tests/test_suite.py",
+        EntityKind::Class,
+    );
+    suite_cls.bases = vec!["tests.test_suite.BaseCase".to_string()];
+
+    let mut test_method = make_entity(
+        "tests.test_suite.TestAuth.test_login",
+        "test_login",
+        "tests.test_suite",
+        "tests/test_suite.py",
+        EntityKind::Method,
+    );
+    test_method.enclosing_class = Some("tests.test_suite.TestAuth".to_string());
+    test_method.is_entry_point = true;
+    test_method.entry_point_kind = Some("pytest".to_string());
+
+    let unused_cls = make_entity(
+        "tests.test_suite.UnusedHelper",
+        "UnusedHelper",
+        "tests.test_suite",
+        "tests/test_suite.py",
+        EntityKind::Class,
+    );
+
+    shard.entities = vec![base_cls, suite_cls, test_method, unused_cls];
+    let idx = ProgramIndex::from_shards(vec![shard], "/repo".to_string(), Vec::new(), Vec::new());
+
+    let reachable = megascope::query::compute_reachable_entities(&idx, &[]);
+    assert!(reachable.contains("tests.test_suite.TestAuth.test_login"));
+    assert!(reachable.contains("tests.test_suite.TestAuth"));
+    assert!(reachable.contains("tests.test_suite.BaseCase"));
+    assert!(!reachable.contains("tests.test_suite.UnusedHelper"));
+
+    let (dead_resp, code) = execute_tool(
+        "analyze-dead-code",
+        &Map::new(),
+        &idx,
+        IndexFreshness::Baked,
+    );
+    assert_eq!(code, ExitCode::Success);
+    let dead_names: Vec<&str> = dead_resp["dead"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["qualifiedName"].as_str().unwrap())
+        .collect();
+    assert_eq!(dead_names, ["tests.test_suite.UnusedHelper"]);
+}
