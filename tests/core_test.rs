@@ -682,6 +682,58 @@ fn test_effective_edges_use_inverse_dispatch_tables() {
 }
 
 #[test]
+fn test_wide_page_offset_does_not_restart_at_zero() {
+    let idx = make_hierarchy_index();
+    let args = json!({"offset": "4294967296"});
+    let (page, code) = execute_tool(
+        "search-functions",
+        args.as_object().unwrap(),
+        &idx,
+        IndexFreshness::Baked,
+    );
+    assert_eq!(code, ExitCode::FindingsOrEmpty);
+    assert_eq!(page["offset"], 1u64 << 32);
+    assert_eq!(page["returned"], 0);
+    assert_eq!(page["hasMore"], false);
+}
+
+#[test]
+fn test_wide_page_limit_preserves_the_requested_window() {
+    let idx = make_hierarchy_index();
+    // On 32-bit targets the page end can overflow even when the limit fits.
+    for limit in [u64::from(u32::MAX), 1u64 << 32] {
+        let args = json!({"query": "handler", "offset": 1, "limit": limit});
+        let (page, code) = execute_tool(
+            "search-functions",
+            args.as_object().unwrap(),
+            &idx,
+            IndexFreshness::Baked,
+        );
+        assert_eq!(code, ExitCode::Success);
+        assert_eq!(page["limit"], limit);
+        assert_eq!(page["returned"], 2);
+        assert_eq!(page["hasMore"], false);
+    }
+}
+
+#[test]
+fn test_wide_traversal_bounds_still_reach_the_second_hop() {
+    let idx = make_hierarchy_index();
+    for key in ["max_depth", "max_paths"] {
+        let args = json!({"to": "hier.Leaf.run", (key): 1u64 << 32});
+        let (paths, code) = execute_tool(
+            "get-call-paths",
+            args.as_object().unwrap(),
+            &idx,
+            IndexFreshness::Baked,
+        );
+        assert_eq!(code, ExitCode::Success);
+        assert_eq!(paths["pathCount"], 2, "{key}");
+        assert_eq!(paths["complete"], true);
+    }
+}
+
+#[test]
 fn test_traversal_tools_report_shortest_paths_and_page_windows() {
     let idx = make_hierarchy_index();
     let run = |tool: &str, args: Value| {
