@@ -306,28 +306,27 @@ fn usage_error(msg: impl Into<String>) -> Value {
 // Identity Resolution & Disambiguation (`not_found` with `didYouMean`, `ambiguous`)
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::large_enum_variant)]
-enum ResolvedTarget {
-    Entity(EntityNode),
-    ExternalEndpoint(String),
+enum ResolvedTarget<'a> {
+    Entity(&'a EntityNode),
+    ExternalEndpoint(&'a str),
     Ambiguous(Value),
     NotFound(Value),
 }
 
-fn resolve_identity(
-    args: &Map<String, Value>,
+fn resolve_identity<'a>(
+    args: &'a Map<String, Value>,
     primary_keys: &[&str],
-    index: &ProgramIndex,
-) -> Result<ResolvedTarget, Value> {
+    index: &'a ProgramIndex,
+) -> Result<ResolvedTarget<'a>, Value> {
     let mut param_used = primary_keys[0];
-    let mut raw_val: Option<String> = None;
+    let mut raw_val: Option<&str> = None;
     // Prefer explicit `usr` / `*_usr` parameters over display names
     for &k in primary_keys {
         if k == "usr" || k.ends_with("_usr") {
             if let Some(v) = args.get(k).and_then(|v| v.as_str()) {
                 if !v.trim().is_empty() {
                     param_used = k;
-                    raw_val = Some(v.trim().to_string());
+                    raw_val = Some(v.trim());
                     break;
                 }
             }
@@ -338,7 +337,7 @@ fn resolve_identity(
             if let Some(v) = args.get(k).and_then(|v| v.as_str()) {
                 if !v.trim().is_empty() {
                     param_used = k;
-                    raw_val = Some(v.trim().to_string());
+                    raw_val = Some(v.trim());
                     break;
                 }
             }
@@ -348,7 +347,7 @@ fn resolve_identity(
         if let Some(v) = args.get("symbol").and_then(|v| v.as_str()) {
             if !v.trim().is_empty() {
                 param_used = "symbol";
-                raw_val = Some(v.trim().to_string());
+                raw_val = Some(v.trim());
             }
         }
     }
@@ -359,7 +358,7 @@ fn resolve_identity(
         )));
     };
 
-    let res = resolve_symbol_string(&query, param_used, index)?;
+    let res = resolve_symbol_string(query, param_used, index)?;
     if let ResolvedTarget::Ambiguous(ref amb_val) = res {
         let filter_opt = args
             .get(&format!("{param_used}_filter"))
@@ -383,7 +382,7 @@ fn resolve_identity(
                 if kept.len() == 1 {
                     if let Some(usr) = kept[0].get("usr").and_then(|v| v.as_str()) {
                         if let Some(&idx) = index.entity_by_usr.get(usr) {
-                            return Ok(ResolvedTarget::Entity(index.entities[idx].clone()));
+                            return Ok(ResolvedTarget::Entity(&index.entities[idx]));
                         }
                     }
                 }
@@ -393,19 +392,19 @@ fn resolve_identity(
     Ok(res)
 }
 
-fn resolve_symbol_string(
-    query: &str,
+fn resolve_symbol_string<'a>(
+    query: &'a str,
     param_used: &str,
-    index: &ProgramIndex,
-) -> Result<ResolvedTarget, Value> {
+    index: &'a ProgramIndex,
+) -> Result<ResolvedTarget<'a>, Value> {
     // 1. Exact USR match
     if let Some(&idx) = index.entity_by_usr.get(query) {
-        return Ok(ResolvedTarget::Entity(index.entities[idx].clone()));
+        return Ok(ResolvedTarget::Entity(&index.entities[idx]));
     }
     // 2. Exact qualified_name match (with overload/duplicate disambiguation)
     if let Some(indices) = index.entities_by_qname.get(query) {
         if indices.len() == 1 {
-            return Ok(ResolvedTarget::Entity(index.entities[indices[0]].clone()));
+            return Ok(ResolvedTarget::Entity(&index.entities[indices[0]]));
         } else if indices.len() > 1 {
             let candidates: Vec<Value> = indices
                 .iter()
@@ -434,12 +433,12 @@ fn resolve_symbol_string(
     // 3. If `query` is a module name, check `<module>` entity
     let mod_init = format!("{query}.<module>");
     if let Some(&idx) = index.entity_by_qname.get(&mod_init) {
-        return Ok(ResolvedTarget::Entity(index.entities[idx].clone()));
+        return Ok(ResolvedTarget::Entity(&index.entities[idx]));
     }
     // 4. Short name match
     if let Some(indices) = index.entities_by_short_name.get(query) {
         if indices.len() == 1 {
-            return Ok(ResolvedTarget::Entity(index.entities[indices[0]].clone()));
+            return Ok(ResolvedTarget::Entity(&index.entities[indices[0]]));
         } else if indices.len() > 1 {
             let candidates: Vec<Value> = indices
                 .iter()
@@ -476,7 +475,7 @@ fn resolve_symbol_string(
         })
         .collect();
     if suffix_matches.len() == 1 {
-        return Ok(ResolvedTarget::Entity(suffix_matches[0].clone()));
+        return Ok(ResolvedTarget::Entity(suffix_matches[0]));
     } else if suffix_matches.len() > 1 {
         let candidates: Vec<Value> = suffix_matches
             .iter()
@@ -502,7 +501,7 @@ fn resolve_symbol_string(
 
     // 6. Check if it is an external edge endpoint (e.g., `subprocess.run`, `time.sleep`)
     if index.callers_by_callee.contains_key(query) || index.callees_by_caller.contains_key(query) {
-        return Ok(ResolvedTarget::ExternalEndpoint(query.to_string()));
+        return Ok(ResolvedTarget::ExternalEndpoint(query));
     }
 
     // 7. Not found -> build `didYouMean` suggestions
@@ -742,7 +741,7 @@ fn tool_get_callers(args: &Map<String, Value>, index: &ProgramIndex) -> Value {
         Err(e) => return e,
     };
     let target_qname = match resolve_identity(args, &["name", "function", "usr", "to"], index) {
-        Ok(ResolvedTarget::Entity(ent)) => ent.qualified_name,
+        Ok(ResolvedTarget::Entity(ent)) => ent.qualified_name.as_str(),
         Ok(ResolvedTarget::ExternalEndpoint(ep)) => ep,
         Ok(ResolvedTarget::Ambiguous(v)) | Ok(ResolvedTarget::NotFound(v)) => return v,
         Err(e) => return e,
@@ -755,7 +754,7 @@ fn tool_get_callers(args: &Map<String, Value>, index: &ProgramIndex) -> Value {
             .get(qname)
             .map(|&i| index.entities[i].usr.as_str())
     };
-    let edges = index.effective_caller_edges(&target_qname);
+    let edges = index.effective_caller_edges(target_qname);
     let mut out = Map::new();
     out.insert("target".to_string(), json!(target_qname));
     let records: Vec<Value> = if distinct {
@@ -814,7 +813,7 @@ fn tool_get_callees(args: &Map<String, Value>, index: &ProgramIndex) -> Value {
         Err(e) => return e,
     };
     let caller_qname = match resolve_identity(args, &["name", "function", "usr", "from"], index) {
-        Ok(ResolvedTarget::Entity(ent)) => ent.qualified_name,
+        Ok(ResolvedTarget::Entity(ent)) => ent.qualified_name.as_str(),
         Ok(ResolvedTarget::ExternalEndpoint(ep)) => ep,
         Ok(ResolvedTarget::Ambiguous(v)) | Ok(ResolvedTarget::NotFound(v)) => return v,
         Err(e) => return e,
@@ -827,7 +826,7 @@ fn tool_get_callees(args: &Map<String, Value>, index: &ProgramIndex) -> Value {
             .get(qname)
             .map(|&i| index.entities[i].usr.as_str())
     };
-    let edges = index.effective_callee_edges(&caller_qname);
+    let edges = index.effective_callee_edges(caller_qname);
     let mut out = Map::new();
     out.insert("caller".to_string(), json!(caller_qname));
     let records: Vec<Value> = if distinct {
@@ -886,18 +885,18 @@ fn tool_get_call_paths(args: &Map<String, Value>, index: &ProgramIndex) -> Value
 
     let to_qname = match resolve_identity(args, &["to", "target", "name", "function", "usr"], index)
     {
-        Ok(ResolvedTarget::Entity(ent)) => ent.qualified_name,
+        Ok(ResolvedTarget::Entity(ent)) => ent.qualified_name.as_str(),
         Ok(ResolvedTarget::ExternalEndpoint(ep)) => ep,
         Ok(ResolvedTarget::Ambiguous(v)) | Ok(ResolvedTarget::NotFound(v)) => return v,
         Err(e) => return e,
     };
 
-    let from_qname: Option<String> = if args.contains_key("from")
+    let from_qname: Option<&str> = if args.contains_key("from")
         || args.contains_key("source")
         || args.contains_key("from_usr")
     {
         match resolve_identity(args, &["from", "source", "from_usr"], index) {
-            Ok(ResolvedTarget::Entity(ent)) => Some(ent.qualified_name),
+            Ok(ResolvedTarget::Entity(ent)) => Some(ent.qualified_name.as_str()),
             Ok(ResolvedTarget::ExternalEndpoint(ep)) => Some(ep),
             Ok(ResolvedTarget::Ambiguous(v)) | Ok(ResolvedTarget::NotFound(v)) => return v,
             Err(e) => return e,
@@ -917,7 +916,7 @@ fn tool_get_call_paths(args: &Map<String, Value>, index: &ProgramIndex) -> Value
     // the target plus the callers along its chain.
     let mut hops: Vec<Hop> = Vec::new();
     let mut queue: VecDeque<(&str, Option<usize>, usize)> = VecDeque::new();
-    queue.push_back((to_qname.as_str(), None, 0));
+    queue.push_back((to_qname, None, 0));
     let mut visit_counts: HashMap<&str, usize> = HashMap::new();
     let mut expansions = 0usize;
     let mut truncated = false;
@@ -930,7 +929,7 @@ fn tool_get_call_paths(args: &Map<String, Value>, index: &ProgramIndex) -> Value
         expansions += 1;
         let callers = index.effective_caller_edges(cur);
         if let Some(last_hop) = tail {
-            let is_match = match &from_qname {
+            let is_match = match from_qname {
                 Some(f) => cur == f,
                 None => {
                     callers.is_empty()
@@ -990,7 +989,7 @@ fn tool_get_call_paths(args: &Map<String, Value>, index: &ProgramIndex) -> Value
                 continue;
             }
             let vc = visit_counts.entry(caller).or_insert(0);
-            if *vc >= 2 && from_qname.as_deref() != Some(caller) {
+            if *vc >= 2 && from_qname != Some(caller) {
                 continue;
             }
             *vc += 1;
@@ -1016,7 +1015,7 @@ fn tool_get_call_hierarchy(args: &Map<String, Value>, index: &ProgramIndex) -> V
             return json!({
                 "qualifiedName": ep,
                 "kind": "external",
-                "incomingCallers": index.effective_caller_edges(&ep).iter().map(|e| e.edge.caller.as_str()).collect::<Vec<_>>(),
+                "incomingCallers": index.effective_caller_edges(ep).iter().map(|e| e.edge.caller.as_str()).collect::<Vec<_>>(),
             });
         }
         Ok(ResolvedTarget::Ambiguous(v)) | Ok(ResolvedTarget::NotFound(v)) => return v,
@@ -1463,7 +1462,7 @@ fn tool_query_nearest_catches(args: &Map<String, Value>, index: &ProgramIndex) -
     let ent = match resolve_identity(args, &["name", "function", "usr"], index) {
         Ok(ResolvedTarget::Entity(e)) => e,
         Ok(ResolvedTarget::ExternalEndpoint(ep)) => {
-            return build_nearest_catches(&ep, index, max_depth);
+            return build_nearest_catches(ep, index, max_depth);
         }
         Ok(ResolvedTarget::Ambiguous(v)) | Ok(ResolvedTarget::NotFound(v)) => return v,
         Err(e) => return e,
@@ -1697,13 +1696,13 @@ fn tool_query_context_managers(args: &Map<String, Value>, index: &ProgramIndex) 
         Ok(p) => p,
         Err(e) => return e,
     };
-    let filter_qname: Option<String> = if args.contains_key("name")
+    let filter_qname: Option<&str> = if args.contains_key("name")
         || args.contains_key("function")
         || args.contains_key("symbol")
         || args.contains_key("usr")
     {
         match resolve_identity(args, &["name", "function", "usr"], index) {
-            Ok(ResolvedTarget::Entity(e)) => Some(e.qualified_name),
+            Ok(ResolvedTarget::Entity(e)) => Some(e.qualified_name.as_str()),
             Ok(ResolvedTarget::ExternalEndpoint(ep)) => Some(ep),
             Ok(ResolvedTarget::Ambiguous(v)) | Ok(ResolvedTarget::NotFound(v)) => return v,
             Err(e) => return e,
@@ -1717,9 +1716,7 @@ fn tool_query_context_managers(args: &Map<String, Value>, index: &ProgramIndex) 
         .iter()
         .filter(|ctx| {
             !ctx.with_scopes.is_empty()
-                && filter_qname
-                    .as_ref()
-                    .is_none_or(|fq| &ctx.caller == fq || &ctx.callee == fq)
+                && filter_qname.is_none_or(|fq| ctx.caller == fq || ctx.callee == fq)
         })
         .collect();
 
@@ -1751,13 +1748,13 @@ fn tool_query_guards(args: &Map<String, Value>, index: &ProgramIndex) -> Value {
         Ok(p) => p,
         Err(e) => return e,
     };
-    let filter_qname: Option<String> = if args.contains_key("name")
+    let filter_qname: Option<&str> = if args.contains_key("name")
         || args.contains_key("function")
         || args.contains_key("symbol")
         || args.contains_key("usr")
     {
         match resolve_identity(args, &["name", "function", "usr"], index) {
-            Ok(ResolvedTarget::Entity(e)) => Some(e.qualified_name),
+            Ok(ResolvedTarget::Entity(e)) => Some(e.qualified_name.as_str()),
             Ok(ResolvedTarget::ExternalEndpoint(ep)) => Some(ep),
             Ok(ResolvedTarget::Ambiguous(v)) | Ok(ResolvedTarget::NotFound(v)) => return v,
             Err(e) => return e,
@@ -1771,9 +1768,7 @@ fn tool_query_guards(args: &Map<String, Value>, index: &ProgramIndex) -> Value {
         .iter()
         .filter(|ctx| {
             !ctx.guards.is_empty()
-                && filter_qname
-                    .as_ref()
-                    .is_none_or(|fq| &ctx.caller == fq || &ctx.callee == fq)
+                && filter_qname.is_none_or(|fq| ctx.caller == fq || ctx.callee == fq)
         })
         .collect();
 
@@ -1871,7 +1866,7 @@ fn tool_query_channel(args: &Map<String, Value>, index: &ProgramIndex) -> Value 
 
 fn tool_query_channels_for_function(args: &Map<String, Value>, index: &ProgramIndex) -> Value {
     let target = match resolve_identity(args, &["name", "function", "usr"], index) {
-        Ok(ResolvedTarget::Entity(e)) => (e.qualified_name, Some(e.usr)),
+        Ok(ResolvedTarget::Entity(e)) => (e.qualified_name.as_str(), Some(e.usr.as_str())),
         Ok(ResolvedTarget::ExternalEndpoint(ep)) => (ep, None),
         Ok(ResolvedTarget::Ambiguous(v)) | Ok(ResolvedTarget::NotFound(v)) => return v,
         Err(e) => return e,
@@ -1883,7 +1878,7 @@ fn tool_query_channels_for_function(args: &Map<String, Value>, index: &ProgramIn
         .filter(|s| {
             s.site_function_display == target.0
                 || s.site_function_usr == target.0
-                || target.1.as_deref() == Some(s.site_function_usr.as_str())
+                || target.1 == Some(s.site_function_usr.as_str())
         })
         .map(|s| serde_json::to_value(s).unwrap_or(Value::Null))
         .collect();
@@ -2207,7 +2202,7 @@ fn tool_lookup_function(args: &Map<String, Value>, index: &ProgramIndex) -> Valu
             "status": "not_found",
             "name": ep,
             "error": format!("'{ep}' is an external unresolved symbol with no indexed definition node"),
-            "didYouMean": suggest_entities(&ep, index, 5),
+            "didYouMean": suggest_entities(ep, index, 5),
         }),
         Ok(ResolvedTarget::Ambiguous(v)) | Ok(ResolvedTarget::NotFound(v)) => v,
         Err(e) => e,
