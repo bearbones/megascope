@@ -186,7 +186,11 @@ struct GraphSectionPayload {
     function_returns: std::collections::BTreeMap<String, Vec<String>>,
 }
 
-/// Resolves the snapshot index path using `--index` -> `$MEGASCOPE_INDEX` / `$PYRX_INDEX` / `$PYREX_INDEX` -> `<project-root>/.megascope/megascope.mgsc` -> `./.megascope/megascope.mgsc`.
+/// Uses the explicit path, then the first readable environment variable among
+/// `MEGASCOPE_INDEX`, `PYRX_INDEX` and `PYREX_INDEX` if its value is nonblank.
+/// Otherwise searches the supplied project root (or the current directory) for
+/// `.megascope/megascope.mgsc`, `.pyrx/megascope.pyrx` and `.pyrex/megascope.pyrx`
+/// in order, defaulting to the first path if none exist.
 pub fn resolve_index_path(explicit: Option<&Path>, project_root: Option<&Path>) -> PathBuf {
     if let Some(p) = explicit {
         return p.to_path_buf();

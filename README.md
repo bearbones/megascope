@@ -28,7 +28,7 @@ Once a language frontend lowers a translation unit or module into a [`ModuleShar
 ### Core Modules
 - [`src/model.rs`](src/model.rs): Unified IR (`EntityNode`, `CallEdge`, `CallSiteContext`, `TryScope`, `WithScope`, `GuardScope`, `ImportEdge`, `ClassSchema`, `EnvAccess`, `ChannelSite`, `ModuleShard`, `IndexScope`, `ExitCode`).
 - [`src/graph.rs`](src/graph.rs): Deterministic whole-program linker (`ProgramIndex::from_shards`) resolving cross-module aliases, MRO/Protocol/virtual method overrides, constructor edges, and deferred `FunctionPointerReturn` joins.
-- [`src/snapshot.rs`](src/snapshot.rs): Sectioned `.mgsc` / `.pyrx` binary format (`MGSC\x00\x01\x00\x00` / `PYRX\x00\x01\x00\x00`) with `xxh3_64` per-section checksums, bounded deserialization, `memmap2` zero-copy reads, atomic temp-file + `sync_all` + rename writes, and map-reduce shard merging (`merge_snapshots`).
+- [`src/snapshot.rs`](src/snapshot.rs): Sectioned `.mgsc` / `.pyrx` binary format (both use `PYRX\x00\x01\x00\x00`) with `xxh3_64` per-section checksums, bounded deserialization, memory-mapped reads with selective decoding, atomic temp-file + `sync_all` + rename writes, and map-reduce shard merging (`merge_snapshots`).
 - [`src/diff.rs`](src/diff.rs): Semantic snapshot diffing (`compute_semantic_diff`), unified diff (`git diff`) line-range parsing, and reverse-BFS change-impact analysis (`analyze_change_impact`).
 - [`src/query.rs`](src/query.rs): 20 registered query tools with uniform `status` + `indexScope` envelopes, `didYouMean` fuzzy symbol suggestions, `ambiguous` candidate lists, and `limit`/`offset`/`hasMore` paging.
 - [`src/ffi.rs`](src/ffi.rs) & [`include/megascope.h`](include/megascope.h): Panic-safe C ABI (`megascope_bake_shards_json`, `megascope_merge_snapshots`, `megascope_diff_snapshots_json`, `megascope_run_verb_json`, `megascope_run_batch_ndjson`, `megascope_string_free`) for non-Rust frontends such as `vycor-cpp`.
@@ -64,13 +64,16 @@ Building produces:
 
 ```bash
 # Ingest JSON ModuleShards emitted by language frontends into a binary snapshot
-megascope ingest --shards shards.json --output .megascope/megascope.mgsc
+megascope ingest --shard shards.json --output .megascope/megascope.mgsc
 
 # Merge multiple binary snapshot shards (including polyglot C++ + Python shards)
-megascope merge --output .megascope/combined.mgsc --inputs cpp.mgsc python.pyrx
+megascope merge --output .megascope/combined.mgsc cpp.mgsc python.pyrx
 
-# Inspect snapshot header counts, bake ID, language tag, and parse outcomes
+# Inspect snapshot header counts, bake ID, and per-module parse outcomes
 megascope info --index .megascope/megascope.mgsc --pretty
+
+# Dump one section of the linked index
+megascope dump --index .megascope/megascope.mgsc --section entities
 
 # Compute semantic diff and transitive blast-radius impact between two snapshots
 megascope diff --before base.mgsc --after head.mgsc --impact --pretty
