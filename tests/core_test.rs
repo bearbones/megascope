@@ -1873,3 +1873,104 @@ fn test_unified_diff_extreme_hunk_offset_saturates_without_overflow() {
     assert_eq!(resp["affectedCount"], 1);
     assert_eq!(resp["affectedEntities"][0]["qualifiedName"], "mod_a.tail");
 }
+
+#[test]
+fn test_ffi_invalid_utf8_arguments_report_usage_error() {
+    let shard = make_empty_shard("mod_a", "mod_a.py");
+    let shards_c = CString::new(serde_json::to_string(&shard).unwrap()).unwrap();
+    let bad_utf8: &[u8] = b"bad_\xff_utf8\0";
+    let bad_ptr = bad_utf8.as_ptr().cast::<c_char>();
+
+    let take_cstr = |ptr: *mut c_char| -> String {
+        assert!(!ptr.is_null(), "expected non-null error message");
+        // SAFETY: The FFI function wrote an owned, NUL-terminated CString
+        // into the output slot; we copy its bytes before freeing it once.
+        let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_string();
+        megascope_string_free(ptr);
+        s
+    };
+
+    let unused_out_c = c"/nonexistent_megascope_ffi_utf8_test/out.mgsc";
+
+    // 1. Invalid UTF-8 `meta_json` in `megascope_bake_shards_json`
+    let mut err_ptr: *mut c_char = std::ptr::null_mut();
+    let rc = megascope_bake_shards_json(
+        shards_c.as_ptr(),
+        bad_ptr,
+        unused_out_c.as_ptr(),
+        &mut err_ptr,
+    );
+    assert_eq!(rc, ExitCode::UsageError.code());
+    assert!(take_cstr(err_ptr).contains("Invalid UTF-8"));
+
+    // 2. Invalid UTF-8 `meta_json` in `megascope_merge_snapshots`
+    let mut err_ptr: *mut c_char = std::ptr::null_mut();
+    let rc = megascope_merge_snapshots(
+        c"[\"missing_input.mgsc\"]".as_ptr(),
+        unused_out_c.as_ptr(),
+        bad_ptr,
+        &mut err_ptr,
+    );
+    assert_eq!(rc, ExitCode::UsageError.code());
+    assert!(take_cstr(err_ptr).contains("Invalid UTF-8"));
+
+    // 3. Invalid UTF-8 `verb` in `megascope_run_verb_json`
+    let mut out_ptr: *mut c_char = std::ptr::null_mut();
+    let mut err_ptr: *mut c_char = std::ptr::null_mut();
+    let rc = megascope_run_verb_json(
+        bad_ptr,
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null(),
+        &mut out_ptr,
+        &mut err_ptr,
+    );
+    assert_eq!(rc, ExitCode::UsageError.code());
+    assert!(out_ptr.is_null());
+    assert!(take_cstr(err_ptr).contains("Invalid UTF-8"));
+
+    // 4. Invalid UTF-8 `index_path` must not silently fall back to `shards_json`
+    let mut out_ptr: *mut c_char = std::ptr::null_mut();
+    let mut err_ptr: *mut c_char = std::ptr::null_mut();
+    let rc = megascope_run_verb_json(
+        c"graph-summary".as_ptr(),
+        c"{}".as_ptr(),
+        bad_ptr,
+        shards_c.as_ptr(),
+        &mut out_ptr,
+        &mut err_ptr,
+    );
+    assert_eq!(rc, ExitCode::UsageError.code());
+    assert!(out_ptr.is_null());
+    assert!(take_cstr(err_ptr).contains("Invalid UTF-8"));
+
+    // 5. Invalid UTF-8 `index_path` for `info` must report UsageError, not missing input
+    let mut out_ptr: *mut c_char = std::ptr::null_mut();
+    let mut err_ptr: *mut c_char = std::ptr::null_mut();
+    let rc = megascope_run_verb_json(
+        c"info".as_ptr(),
+        c"{}".as_ptr(),
+        bad_ptr,
+        std::ptr::null(),
+        &mut out_ptr,
+        &mut err_ptr,
+    );
+    assert_eq!(rc, ExitCode::UsageError.code());
+    assert!(out_ptr.is_null());
+    assert!(take_cstr(err_ptr).contains("Invalid UTF-8"));
+
+    // 6. Invalid UTF-8 `shards_json` must report UsageError, not missing input
+    let mut out_ptr: *mut c_char = std::ptr::null_mut();
+    let mut err_ptr: *mut c_char = std::ptr::null_mut();
+    let rc = megascope_run_verb_json(
+        c"graph-summary".as_ptr(),
+        c"{}".as_ptr(),
+        std::ptr::null(),
+        bad_ptr,
+        &mut out_ptr,
+        &mut err_ptr,
+    );
+    assert_eq!(rc, ExitCode::UsageError.code());
+    assert!(out_ptr.is_null());
+    assert!(take_cstr(err_ptr).contains("Invalid UTF-8"));
+}
