@@ -1391,6 +1391,11 @@ fn tool_query_throw_propagation(
             let catching_handler = ctx.and_then(|c| find_catching_handler(c, &raised_types));
 
             if let Some((handler_line, caught_tys)) = catching_handler {
+                // One expansion can yield several caught paths before the next queue check.
+                if paths.len() >= max_paths {
+                    truncated = true;
+                    break;
+                }
                 let mut next_chain = chain.clone();
                 next_chain.push(edge.caller.clone());
                 caught_count += 1;
