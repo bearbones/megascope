@@ -196,7 +196,8 @@ pub extern "C" fn megascope_bake_shards_json(
                         "output_path must not be null or empty".to_string(),
                     )
                 })?;
-            let meta_opts = parse_meta_json(cstr_to_opt_str(meta_json).ok().flatten());
+            let meta_str = cstr_to_opt_str(meta_json).map_err(|e| (ExitCode::UsageError, e))?;
+            let meta_opts = parse_meta_json(meta_str);
             let shards =
                 parse_shards_json_str(shards_str).map_err(|e| (ExitCode::IndexError, e))?;
             let index = ProgramIndex::from_shards(
@@ -246,7 +247,8 @@ pub extern "C" fn megascope_merge_snapshots(
                         "output_path must not be null or empty".to_string(),
                     )
                 })?;
-            let meta_opts = parse_meta_json(cstr_to_opt_str(meta_json).ok().flatten());
+            let meta_str = cstr_to_opt_str(meta_json).map_err(|e| (ExitCode::UsageError, e))?;
+            let meta_opts = parse_meta_json(meta_str);
 
             let paths: Vec<PathBuf> = if inputs_str.trim_start().starts_with('[') {
                 serde_json::from_str::<Vec<String>>(inputs_str)
@@ -304,8 +306,12 @@ pub extern "C" fn megascope_run_verb_json(
     catch_ffi_panic(error_out, || {
         let verb_str = match cstr_to_opt_str(verb) {
             Ok(Some(v)) => v,
-            _ => {
+            Ok(None) => {
                 set_out_cstr(error_out, "verb must not be null or empty".to_string());
+                return ExitCode::UsageError.code();
+            }
+            Err(e) => {
+                set_out_cstr(error_out, e);
                 return ExitCode::UsageError.code();
             }
         };
@@ -418,8 +424,23 @@ pub extern "C" fn megascope_run_verb_json(
             return ExitCode::Success.code();
         }
 
+        let idx_path_opt = match cstr_to_opt_str(index_path) {
+            Ok(v) => v,
+            Err(e) => {
+                set_out_cstr(error_out, e);
+                return ExitCode::UsageError.code();
+            }
+        };
+        let shards_json_opt = match cstr_to_opt_str(shards_json) {
+            Ok(v) => v,
+            Err(e) => {
+                set_out_cstr(error_out, e);
+                return ExitCode::UsageError.code();
+            }
+        };
+
         if verb_str == "info" {
-            if let Ok(Some(idx_p)) = cstr_to_opt_str(index_path) {
+            if let Some(idx_p) = idx_path_opt {
                 match load_snapshot_info(Path::new(idx_p)) {
                     Ok((summary, meta)) => {
                         let scope = IndexScope::from_meta(&meta, IndexFreshness::Unchecked);
@@ -454,10 +475,7 @@ pub extern "C" fn megascope_run_verb_json(
         } else {
             tool_sections(verb_str)
         };
-        let (index, freshness) = match (
-            cstr_to_opt_str(index_path).ok().flatten(),
-            cstr_to_opt_str(shards_json).ok().flatten(),
-        ) {
+        let (index, freshness) = match (idx_path_opt, shards_json_opt) {
             (Some(idx_p), _) => match load_snapshot_sections(Path::new(idx_p), sections) {
                 Ok(idx) => (idx, IndexFreshness::Unchecked),
                 Err(e) => {
