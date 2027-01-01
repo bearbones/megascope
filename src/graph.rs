@@ -720,8 +720,27 @@ impl ProgramIndex {
 
     pub fn rebuild_lookup_tables(&mut self) {
         let entities = &self.entities;
-        self.entity_by_qname = last_index_by_key(entities.iter().map(|e| &e.qualified_name));
-        self.entities_by_qname = indices_by_key(entities.iter().map(|e| &e.qualified_name));
+        // Linking already orders entities by qualified name. A stable sort of the
+        // borrowed keys is linear in that case and also handles reordered linker output.
+        let mut names: Vec<_> = entities
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.qualified_name.as_str(), i))
+            .collect();
+        names.sort_by_key(|&(name, _)| name);
+        self.entities_by_qname = names
+            .chunk_by(|a, b| a.0 == b.0)
+            .map(|group| {
+                let indices = group.iter().map(|&(_, index)| index).collect();
+                (group[0].0.to_owned(), indices)
+            })
+            .collect();
+        drop(names);
+        self.entity_by_qname = self
+            .entities_by_qname
+            .iter()
+            .map(|(name, slots)| (name.clone(), slots[slots.len() - 1]))
+            .collect();
         self.entity_by_usr = last_index_by_key(entities.iter().map(|e| &e.usr));
         self.entities_by_short_name = indices_by_key(entities.iter().map(|e| &e.name));
         self.callees_by_caller = indices_by_key(self.calls.iter().map(|c| &c.caller));
