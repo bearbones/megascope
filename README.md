@@ -111,12 +111,14 @@ megascope batch --index .megascope/megascope.mgsc < queries.ndjson
 
 ## Response Envelope & Exit Codes
 
-Every `megascope` JSON/NDJSON response includes a top-level `status` (`"ok"`, `"not_found"`, `"ambiguous"`, `"unavailable"`, `"usage_error"`) and `indexScope` provenance block (`bake`, `language`, `freshness`, `requested`, `indexed`, `partial`, `failed`, `complete`):
+JSON query results include `status` (`"ok"`, `"not_found"`, `"ambiguous"`, `"unavailable"`, `"usage_error"`). Queries run against an index include `indexScope` with `freshness`, `requested`, `indexed`, `partial`, `failed` and `complete` (all requested modules indexed). Snapshot queries also include `indexScope.bake`. The `tools` command and errors before query execution omit `indexScope`.
+
+With `--format ndjson`, a query with a records array emits a `_summary` object containing the other fields, then one line per record. Other results use one JSON line. The `batch` command emits one JSON response per nonblank input line and exits 0 after processing requests, even when individual queries fail.
 
 | Exit Code | Meaning |
 | :---: | :--- |
-| `0` | Non-empty query result or successful lifecycle command |
-| `1` | Empty query result or `not_found` (includes fuzzy `didYouMean` suggestions) |
+| `0` | Successful command or query, including `analyze-dead-code --limit 0` when `deadCount` is positive |
+| `1` | Empty records array (even with `status: "ok"`, except as above) or `not_found`. Symbol misses include `didYouMean` suggestions |
 | `2` | CLI or query `usage_error` |
 | `3` | Index error, checksum mismatch, or `unavailable` |
 | `4` | `ambiguous` symbol identity (includes disambiguated `candidates` list with USRs) |
