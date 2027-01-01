@@ -1821,3 +1821,18 @@ fn test_atomic_write_never_opens_a_claimed_temp_name() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_inline_suppression_at_u32_max_does_not_overflow_or_wrap() {
+    let mut shard = make_empty_shard("mod_a", "mod_a.py");
+    shard.inline_suppressions.push(InlineSuppression {
+        line: u32::MAX,
+        checks: vec!["dead-code".to_string()],
+    });
+    let idx = ProgramIndex::from_shards(vec![shard], "/repo".to_string(), Vec::new(), Vec::new());
+    let decoded = deserialize_snapshot(&serialize_snapshot(&idx).unwrap()).unwrap();
+
+    assert!(decoded.is_suppressed("mod_a.py", u32::MAX, "dead-code"));
+    assert!(!decoded.is_suppressed("mod_a.py", 0, "dead-code"));
+    assert!(!decoded.is_suppressed("mod_a.py", 1, "dead-code"));
+}
