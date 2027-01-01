@@ -1821,6 +1821,49 @@ fn make_control_flow_shard() -> ModuleShard {
 }
 
 #[test]
+fn test_throw_propagation_limits_catches_from_one_caller_list() {
+    let mut shard = make_control_flow_shard();
+    let mut second = shard.raw_contexts[0].clone();
+    second.context_id = 1;
+    second.line = 20;
+    second.try_scopes[0].handlers[0].line = 22;
+    shard.raw_contexts.push(second);
+    // Keep the worker's call to time.sleep outside both handlers.
+    shard.raw_calls[1].context_id = 2;
+    shard
+        .raw_calls
+        .push(make_call("mod_a.entry", "mod_a.worker", 20, 1));
+    let index = ProgramIndex::from_shards(vec![shard], String::new(), vec![], vec![]);
+    let query = |max_paths: usize| {
+        let args = json!({"name": "mod_a.worker", "max_paths": max_paths});
+        execute_tool(
+            "query-throw-propagation",
+            args.as_object().unwrap(),
+            &index,
+            IndexFreshness::Unchecked,
+        )
+        .0
+    };
+
+    let full = query(2);
+    assert_eq!(full["pathCount"], 2);
+    assert_eq!(full["paths"][0]["handlerLine"], 12);
+    assert_eq!(full["paths"][1]["handlerLine"], 22);
+    assert_eq!(full["complete"], true);
+    assert_eq!(full["exhaustive"], true);
+    assert_eq!(full["verdict"], "always_caught");
+
+    let limited = query(1);
+    assert_eq!(limited["pathCount"], 1);
+    assert_eq!(limited["caughtPathCount"], 1);
+    assert_eq!(limited["uncaughtPathCount"], 0);
+    assert_eq!(limited["paths"], json!([full["paths"][0]]));
+    assert_eq!(limited["complete"], false);
+    assert_eq!(limited["exhaustive"], false);
+    assert_eq!(limited["verdict"], "observed_caught");
+}
+
+#[test]
 fn test_selective_section_loading_matches_full_load() {
     let idx = ProgramIndex::from_shards(
         vec![make_control_flow_shard()],
