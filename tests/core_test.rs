@@ -1131,6 +1131,40 @@ fn test_virtual_dispatch_from_explicit_base_method_usr() {
 }
 
 #[test]
+fn test_deferred_call_resolves_returned_import_alias() {
+    let mut lib = make_empty_shard("lib", "lib.py");
+    lib.entities.push(make_entity(
+        "lib.run",
+        "run",
+        "lib",
+        "lib.py",
+        EntityKind::Function,
+    ));
+    let mut app = make_empty_shard("app", "app.py");
+    app.entities = vec![
+        make_entity("app.main", "main", "app", "app.py", EntityKind::Function),
+        make_entity("app.pick", "pick", "app", "app.py", EntityKind::Function),
+    ];
+    // from lib import run as handler
+    // def pick(): return handler
+    // def main(): pick()()
+    app.import_bindings
+        .insert("handler".into(), ("lib".into(), Some("run".into())));
+    app.function_returns
+        .insert("app.pick".into(), vec!["app.handler".into()]);
+    let mut call = link_call("app.main", "app.pick", "app.py", 3, 0);
+    call.kind = CallEdgeKind::FunctionPointerReturn;
+    app.raw_calls.push(call);
+
+    let index = ProgramIndex::from_shards(vec![app, lib], "/repo".into(), vec![], vec![]);
+    let callees = index.effective_callees("app.main");
+    assert_eq!(callees.len(), 1);
+    assert_eq!(callees[0].callee, "lib.run");
+    assert_eq!(callees[0].kind, CallEdgeKind::FunctionPointer);
+    assert_eq!(index.effective_callers("lib.run"), callees);
+}
+
+#[test]
 fn test_linking_resolution_rules() {
     let method = |cls: &str, name: &str, module: &str, file: &str| {
         let mut m = make_entity(
