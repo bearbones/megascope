@@ -344,29 +344,46 @@ impl ProgramIndex {
             }
         }
 
+        // First definition of `mname` on `cls` or along `cls`'s MRO.
+        let effective_class_method = |cls: &str, mname: &str| -> Option<&str> {
+            if let Some(mro) = class_mros.get(cls) {
+                mro.iter()
+                    .find_map(|anc| class_methods.get(&(anc.as_str(), mname)).copied())
+            } else {
+                class_methods.get(&(cls, mname)).copied()
+            }
+        };
+
         // Structural Protocol matching: if class P is a Protocol with methods {m1, m2},
-        // any class C implementing {m1, m2} is recorded as a structural subtype of P
-        for proto_cls in &class_is_protocol {
-            if let Some(proto_methods) = methods_by_class.get(proto_cls.as_str()) {
-                let required: Vec<&str> = proto_methods
-                    .iter()
-                    .copied()
-                    .filter(|m| !m.starts_with("__"))
-                    .collect();
-                if !required.is_empty() {
-                    let mut structural: Vec<&str> = Vec::new();
-                    for (&cand_cls, cand_methods) in &methods_by_class {
-                        if cand_cls != proto_cls
-                            && required.iter().all(|req| cand_methods.contains(req))
-                        {
-                            structural.push(cand_cls);
+        // any class C implementing {m1, m2} (directly or inherited along C's MRO) is a subtype of P.
+        if !class_is_protocol.is_empty() {
+            let mut candidate_classes: BTreeSet<&str> =
+                class_mros.keys().map(String::as_str).collect();
+            candidate_classes.extend(methods_by_class.keys().copied());
+            for proto_cls in &class_is_protocol {
+                if let Some(proto_methods) = methods_by_class.get(proto_cls.as_str()) {
+                    let required: Vec<&str> = proto_methods
+                        .iter()
+                        .copied()
+                        .filter(|m| !m.starts_with("__"))
+                        .collect();
+                    if !required.is_empty() {
+                        let mut structural: Vec<&str> = Vec::new();
+                        for &cand_cls in &candidate_classes {
+                            if cand_cls != proto_cls
+                                && required
+                                    .iter()
+                                    .all(|req| effective_class_method(cand_cls, req).is_some())
+                            {
+                                structural.push(cand_cls);
+                            }
                         }
-                    }
-                    if !structural.is_empty() {
-                        let subs = subclasses.entry(proto_cls.clone()).or_default();
-                        subs.extend(structural.into_iter().map(str::to_string));
-                        subs.sort();
-                        subs.dedup();
+                        if !structural.is_empty() {
+                            let subs = subclasses.entry(proto_cls.clone()).or_default();
+                            subs.extend(structural.into_iter().map(str::to_string));
+                            subs.sort();
+                            subs.dedup();
+                        }
                     }
                 }
             }
@@ -385,8 +402,8 @@ impl ProgramIndex {
                     };
                     let mut derived_methods: Vec<&str> = Vec::new();
                     for derived_cls in derived_list {
-                        if let Some(&derived_mqname) =
-                            class_methods.get(&(derived_cls.as_str(), mname))
+                        if let Some(derived_mqname) =
+                            effective_class_method(derived_cls.as_str(), mname)
                         {
                             if derived_mqname != base_mqname {
                                 derived_methods.push(derived_mqname);
@@ -414,6 +431,41 @@ impl ProgramIndex {
                             .push(ent.qualified_name.clone());
                     }
                 }
+            }
+        }
+        // Transitively close `method_overrides` across multi-hop explicit virtual override chains.
+        let override_keys: Vec<String> = method_overrides.keys().cloned().collect();
+        let mut transitive = Vec::new();
+        let mut seen_overrides = HashSet::new();
+        for base_m in &override_keys {
+            if !method_overrides[base_m]
+                .iter()
+                .any(|ov| method_overrides.contains_key(ov))
+            {
+                continue;
+            }
+            transitive.clear();
+            seen_overrides.clear();
+            seen_overrides.insert(base_m.clone());
+            for ov in &method_overrides[base_m] {
+                if seen_overrides.insert(ov.clone()) {
+                    transitive.push(ov.clone());
+                }
+            }
+            let mut cursor = 0;
+            while cursor < transitive.len() {
+                let cur = transitive[cursor].clone();
+                cursor += 1;
+                if let Some(sub_ovs) = method_overrides.get(&cur) {
+                    for sov in sub_ovs {
+                        if seen_overrides.insert(sov.clone()) {
+                            transitive.push(sov.clone());
+                        }
+                    }
+                }
+            }
+            if let Some(list) = method_overrides.get_mut(base_m) {
+                *list = transitive.clone();
             }
         }
         for list in method_overrides.values_mut() {

@@ -2256,3 +2256,100 @@ fn test_module_alias_receiver_and_super_alias_resolution() {
         ]
     );
 }
+
+#[test]
+fn test_inherited_protocol_and_transitive_virtual_method_overrides() {
+    // 1. Structural Protocol satisfied via inherited methods (`BaseReader.read` + `Buffered.write`,
+    // plus `FastBuffered(Buffered)` overriding `read` while inheriting `write`).
+    let mut py = make_empty_shard("hier", "hier.py");
+    let mut stream = hier_class("Stream");
+    stream.is_protocol = true;
+    let base_reader = hier_class("BaseReader");
+    let mut buffered = hier_class("Buffered");
+    buffered.bases = vec!["hier.BaseReader".to_string()];
+    let mut fast = hier_class("FastBuffered");
+    fast.bases = vec!["hier.Buffered".to_string()];
+
+    py.entities = vec![
+        stream,
+        hier_method("Stream", "read"),
+        hier_method("Stream", "write"),
+        base_reader,
+        hier_method("BaseReader", "read"),
+        buffered,
+        hier_method("Buffered", "write"),
+        fast,
+        hier_method("FastBuffered", "read"),
+        make_entity(
+            "hier.consume",
+            "consume",
+            "hier",
+            "hier.py",
+            EntityKind::Function,
+        ),
+    ];
+    py.raw_calls = vec![
+        hier_call(
+            "hier.consume",
+            "hier.Stream.read",
+            10,
+            CallEdgeKind::BoundMethod,
+        ),
+        hier_call(
+            "hier.consume",
+            "hier.Stream.write",
+            11,
+            CallEdgeKind::BoundMethod,
+        ),
+    ];
+
+    // 2. Three-level C++ virtual method override chain linked solely by direct base method USRs.
+    let mut cpp = make_empty_shard("app", "app.cpp");
+    let v_base = make_entity("Base::run", "run", "app", "app.cpp", EntityKind::Method);
+    let mut v_mid = make_entity("Mid::run", "run", "app", "app.cpp", EntityKind::Method);
+    v_mid.bases.push(v_base.usr.clone());
+    let mut v_leaf = make_entity("Leaf::run", "run", "app", "app.cpp", EntityKind::Method);
+    v_leaf.bases.push(v_mid.usr.clone());
+    cpp.entities = vec![
+        v_base,
+        v_mid,
+        v_leaf,
+        make_entity(
+            "app::entry",
+            "entry",
+            "app",
+            "app.cpp",
+            EntityKind::Function,
+        ),
+    ];
+    let mut vcall = link_call("app::entry", "Base::run", "app.cpp", 20, 0);
+    vcall.kind = CallEdgeKind::DynamicDispatch;
+    cpp.raw_calls.push(vcall);
+
+    let idx = ProgramIndex::from_shards(vec![py, cpp], "/repo".to_string(), Vec::new(), Vec::new());
+
+    // BaseReader alone lacks `write`, while Buffered and FastBuffered provide both `read` and `write`.
+    assert_eq!(
+        idx.subclasses["hier.Stream"],
+        ["hier.Buffered", "hier.FastBuffered"]
+    );
+    assert_eq!(
+        idx.method_overrides["hier.Stream.read"],
+        ["hier.BaseReader.read", "hier.FastBuffered.read"]
+    );
+    assert_eq!(
+        idx.method_overrides["hier.Stream.write"],
+        ["hier.Buffered.write"]
+    );
+
+    // Transitive explicit virtual method USRs reach `Leaf::run` from a call to `Base::run`.
+    assert_eq!(idx.method_overrides["Base::run"], ["Leaf::run", "Mid::run"]);
+    let leaf_callers = idx.effective_callers("Leaf::run");
+    assert_eq!(leaf_callers.len(), 1);
+    assert_eq!(leaf_callers[0].caller, "app::entry");
+    assert!(
+        idx.effective_callees("app::entry")
+            .iter()
+            .any(|e| e.callee == "Leaf::run" && e.kind == CallEdgeKind::DynamicDispatch)
+    );
+}
