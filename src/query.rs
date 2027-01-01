@@ -1202,12 +1202,18 @@ fn tool_get_import_chains(args: &Map<String, Value>, index: &ProgramIndex) -> Va
                 truncated = true;
                 break 'outer;
             }
-            if depth >= max_depth {
-                continue;
-            }
             let Some(out_edges) = adj.get(cur) else {
                 continue;
             };
+            if depth >= max_depth {
+                if out_edges.iter().any(|imp| {
+                    let target = imp.target_module.as_str();
+                    matches_target(target) || !visited.contains(target)
+                }) {
+                    truncated = true;
+                }
+                continue;
+            }
             seen_targets.clear();
             for &imp in out_edges {
                 let target = imp.target_module.as_str();
