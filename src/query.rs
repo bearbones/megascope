@@ -999,19 +999,20 @@ fn tool_get_call_paths(args: &Map<String, Value>, index: &ProgramIndex) -> Value
             }
             let vc = visit_counts.entry(caller).or_insert(0);
             if *vc >= 2 && from_qname != Some(caller) {
-                let next_callers = index.effective_caller_edges(caller);
-                let would_match = from_qname.is_none()
-                    && (next_callers.is_empty()
-                        || index
-                            .entity_by_qname
-                            .get(caller)
-                            .is_some_and(|&i| index.entities[i].is_entry_point));
-                let has_unvisited_hop = next_callers.iter().any(|ne| {
-                    let nc = ne.edge.caller.as_str();
-                    nc != caller && !on_current_path(nc, tail, &hops)
-                });
-                if would_match || has_unvisited_hop {
-                    truncated = true;
+                // Results are incomplete only if this caller could start a path or extend one.
+                if !truncated {
+                    let next_callers = index.effective_caller_edges(caller);
+                    let could_start = from_qname.is_none()
+                        && (next_callers.is_empty()
+                            || index
+                                .entity_by_qname
+                                .get(caller)
+                                .is_some_and(|&i| index.entities[i].is_entry_point));
+                    truncated = could_start
+                        || next_callers.iter().any(|next| {
+                            let next = next.edge.caller.as_str();
+                            next != caller && !on_current_path(next, tail, &hops)
+                        });
                 }
                 continue;
             }
