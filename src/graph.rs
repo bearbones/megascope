@@ -267,14 +267,25 @@ impl ProgramIndex {
                         continue;
                     }
                 }
-                if let Some((prefix, tail)) = cur.rsplit_once('.') {
+                let mut rewritten = None;
+                for (dot_idx, _) in cur.rmatch_indices('.') {
+                    let prefix = &cur[..dot_idx];
                     if let Some(mapped_prefix) = global_aliases.get(prefix) {
-                        let candidate = format!("{mapped_prefix}.{tail}");
-                        if candidate != cur {
-                            cur = candidate;
-                            continue;
+                        if mapped_prefix != prefix {
+                            let tail = &cur[dot_idx + 1..];
+                            let mut candidate =
+                                String::with_capacity(mapped_prefix.len() + 1 + tail.len());
+                            candidate.push_str(mapped_prefix);
+                            candidate.push('.');
+                            candidate.push_str(tail);
+                            rewritten = Some(candidate);
+                            break;
                         }
                     }
+                }
+                if let Some(candidate) = rewritten {
+                    cur = candidate;
+                    continue;
                 }
                 break;
             }
@@ -429,8 +440,14 @@ impl ProgramIndex {
                 // Resolve `super(ClassName).method`
                 let target = if let Some(rest) = edge.callee.strip_prefix("super(") {
                     if let Some((cls_name, method_name)) = rest.split_once(").") {
-                        resolve_super_method(cls_name, method_name, &class_mros, &class_methods)
-                            .unwrap_or_else(|| format!("{cls_name}.{method_name}"))
+                        let resolved_cls = resolve_symbol(cls_name);
+                        resolve_super_method(
+                            &resolved_cls,
+                            method_name,
+                            &class_mros,
+                            &class_methods,
+                        )
+                        .unwrap_or_else(|| format!("{resolved_cls}.{method_name}"))
                     } else {
                         resolve_symbol(&edge.callee)
                     }
