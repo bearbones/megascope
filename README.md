@@ -31,7 +31,7 @@ Once a language frontend lowers a translation unit or module into a [`ModuleShar
 - [`src/snapshot.rs`](src/snapshot.rs): Sectioned `.mgsc` / `.pyrx` binary format (both use `PYRX\x00\x01\x00\x00`) with `xxh3_64` per-section checksums, bounded deserialization, memory-mapped reads with selective decoding, atomic temp-file + `sync_all` + rename writes, and map-reduce shard merging (`merge_snapshots`).
 - [`src/diff.rs`](src/diff.rs): Semantic snapshot diffing (`compute_semantic_diff`), unified diff (`git diff`) line-range parsing, and reverse-BFS change-impact analysis (`analyze_change_impact`).
 - [`src/query.rs`](src/query.rs): 20 registered query tools with uniform `status` + `indexScope` envelopes, `didYouMean` fuzzy symbol suggestions, `ambiguous` candidate lists, and `limit`/`offset`/`hasMore` paging.
-- [`src/ffi.rs`](src/ffi.rs) & [`include/megascope.h`](include/megascope.h): Panic-safe C ABI (`megascope_bake_shards_json`, `megascope_merge_snapshots`, `megascope_diff_snapshots_json`, `megascope_run_verb_json`, `megascope_run_batch_ndjson`, `megascope_string_free`) for non-Rust frontends such as `vycor-cpp`.
+- [`src/ffi.rs`](src/ffi.rs) & [`include/megascope.h`](include/megascope.h): Panic-safe C ABI (`megascope_bake_shards_json`, `megascope_merge_snapshots`, `megascope_run_verb_json`, `megascope_format_help`, `megascope_string_free`, `megascope_free_string`) for non-Rust frontends such as `vycor-cpp`. Use the `diff` verb for snapshot diffs. Batch execution is available through the CLI.
 
 ---
 
