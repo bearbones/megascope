@@ -109,7 +109,7 @@ fn panic_payload_to_string(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 /// Helper that executes `f` inside `std::panic::catch_unwind`, converting any panic into
-/// exit code `-99` and writing the panic message to `*error_out`.
+/// exit code `-99` and writing the panic message to `*error_out` if supplied.
 pub fn catch_ffi_panic<F>(error_out: *mut *mut c_char, f: F) -> i32
 where
     F: FnOnce() -> i32,
@@ -127,7 +127,7 @@ where
     }
 }
 
-/// Frees a heap-allocated C string returned by any `megascope_*` C ABI function.
+/// Frees an owned string returned by the C ABI. A null pointer has no effect.
 #[unsafe(no_mangle)]
 pub extern "C" fn megascope_string_free(ptr: *mut c_char) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -147,8 +147,8 @@ pub extern "C" fn megascope_free_string(ptr: *mut c_char) {
     megascope_string_free(ptr);
 }
 
-/// Returns a newly heap-allocated C string describing all registered `megascope` verbs and tools.
-/// Caller must free the returned pointer with `megascope_string_free`.
+/// Returns an owned string describing the registered query tools, or null on error or panic.
+/// Free the returned pointer with [`megascope_string_free`] or its alias.
 #[unsafe(no_mangle)]
 pub extern "C" fn megascope_format_help() -> *mut c_char {
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -291,9 +291,11 @@ pub extern "C" fn megascope_merge_snapshots(
     })
 }
 
-/// Runs any `megascope` verb (`info`, `dump`, `diff`, `tools`, or any registered query tool)
-/// against either a snapshot file (`index_path`) or in-memory `ModuleShard`s (`shards_json`).
-/// Writes the formatted response string to `*output_out` and returns the `ExitCode` (`0..=4`, or `-99` on panic).
+/// Runs `dump` or a query against `index_path`, falling back to `shards_json` if the path is absent.
+/// Pass `index_path` for `info`. The `diff` verb takes `before` and `after` paths in `args_json`.
+/// The `tools` verb lists registered queries without an index.
+/// Writes responses to `*output_out` and setup errors to `*error_out` when supplied.
+/// Returns the [`ExitCode`] value or `-99` on a caught panic.
 #[unsafe(no_mangle)]
 pub extern "C" fn megascope_run_verb_json(
     verb: *const c_char,
