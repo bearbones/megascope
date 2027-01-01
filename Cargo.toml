@@ -32,3 +32,5 @@ regex = "1.11"
 [lints.clippy]
 collapsible_if = "allow"
 not_unsafe_ptr_arg_deref = "allow"
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "deny"
