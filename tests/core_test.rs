@@ -109,6 +109,26 @@ fn test_diamond_dedup_requires_matching_module_and_file() {
 }
 
 #[test]
+fn test_qualified_name_tables_preserve_overload_order_after_relinking() {
+    let mut shard = make_empty_shard("pkg", "pkg.cpp");
+    let function = |name: &str| make_entity(name, name, "pkg", "pkg.cpp", EntityKind::Function);
+    let mut overload = function("run");
+    overload.usr.push_str("(int)");
+    shard.entities = vec![overload, function("stop"), function("run")];
+    let mut index = ProgramIndex::from_shards(vec![shard], String::new(), vec![], vec![]);
+    assert_eq!(index.entities_by_qname["run"], [0, 1]);
+    assert_eq!(index.entity_by_qname["run"], 1);
+
+    // A language linker may leave overloads in nonadjacent slots.
+    index.entities.swap(1, 2);
+    index.rebuild_lookup_tables();
+    assert_eq!(index.entities_by_qname["run"], [0, 2]);
+    assert_eq!(index.entity_by_qname["run"], 2);
+    assert_eq!(index.entities_by_qname["stop"], [1]);
+    assert_eq!(index.entity_by_qname["stop"], 1);
+}
+
+#[test]
 fn test_deterministic_linking_and_function_pointer_returns() {
     let mut s1 = make_empty_shard("core", "src/core.cpp");
     let mut main_fn = make_entity(
