@@ -2,8 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Exit codes shared across `megascope`, `pyrex`, and `vycor-cpp`:
-/// - `0`: Clean check run or non-empty query result
-/// - `1`: Check findings reported, or empty query result / `not_found`
+/// - `0`: Clean check run, successful command or non-empty query result
+/// - `1`: Check findings, empty records or `not_found`. A zero-limit dead-code
+///   summary succeeds when the dead count is positive.
 /// - `2`: CLI usage or configuration error
 /// - `3`: Index error, parse failure, or `unavailable` facts
 /// - `4`: Ambiguous symbol identity
@@ -23,7 +24,7 @@ impl ExitCode {
     }
 }
 
-/// Result status stamped onto every `megascope` JSON/NDJSON response.
+/// Status of a query result, included in the summary for NDJSON record streams.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResultStatus {
@@ -55,7 +56,8 @@ pub enum IndexFreshness {
     Unknown,
 }
 
-/// Provenance and coverage metadata included as `indexScope` on every query payload.
+/// Provenance and module coverage of a query executed against an index.
+/// The `bake` field is omitted for [`IndexFreshness::Baked`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexScope {
     #[serde(skip_serializing_if = "Option::is_none")]
