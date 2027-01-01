@@ -1,3 +1,15 @@
+//! Pointer requirements for the C ABI and its Rust entry points.
+//!
+//! Each non-null input must point to a NUL-terminated string in a single
+//! allocation, readable and unchanged for the duration of the call, with
+//! at most `isize::MAX` bytes including the terminator. Each
+//! non-null output must point to a distinct, aligned, exclusively writable
+//! pointer slot, valid even if the call unwinds into the panic handler.
+//! Free each returned string exactly once with [`megascope_string_free`] or
+//! its alias, passing the original pointer with the terminator unmoved.
+//!
+//! The safe Rust signatures do not enforce these requirements.
+
 use crate::diff::compute_semantic_diff;
 use crate::graph::ProgramIndex;
 use crate::model::{ExitCode, IndexFreshness, IndexScope};
@@ -15,7 +27,8 @@ fn cstr_to_opt_str<'a>(ptr: *const c_char) -> Result<Option<&'a str>, String> {
     if ptr.is_null() {
         return Ok(None);
     }
-    // SAFETY: Caller guarantees `ptr` is a valid null-terminated C string.
+    // SAFETY: Relies on the caller keeping the input readable through its NUL
+    // and immutable for the whole call. All uses of the borrow end in that call.
     let s = unsafe { CStr::from_ptr(ptr) }
         .to_str()
         .map_err(|e| format!("Invalid UTF-8 in C string argument: {e}"))?;
@@ -28,7 +41,8 @@ fn set_out_cstr(out_ptr: *mut *mut c_char, val: String) {
     }
     let clean = val.replace('\0', " ");
     if let Ok(cstr) = CString::new(clean) {
-        // SAFETY: `out_ptr` was checked non-null.
+        // SAFETY: The FFI caller must supply an aligned, exclusively writable
+        // slot for any non-null output. The write transfers CString ownership.
         unsafe {
             *out_ptr = cstr.into_raw();
         }
@@ -116,7 +130,8 @@ where
 pub extern "C" fn megascope_string_free(ptr: *mut c_char) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if !ptr.is_null() {
-            // SAFETY: `ptr` was allocated via `CString::into_raw` by `megascope`.
+            // SAFETY: Relies on the caller returning sole ownership of the
+            // original CString::into_raw allocation with its NUL at the same offset.
             unsafe {
                 let _ = CString::from_raw(ptr);
             }

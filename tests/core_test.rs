@@ -373,6 +373,8 @@ fn test_c_abi_bake_merge_and_query() {
     );
     assert_eq!(rc, 0);
     assert!(!out_ptr.is_null());
+    // SAFETY: The verb returned an owned, NUL-terminated CString. We copy
+    // its contents before freeing it, with no intervening mutation.
     let out_str = unsafe { CStr::from_ptr(out_ptr) }
         .to_str()
         .unwrap()
@@ -1200,6 +1202,8 @@ fn test_ffi_invalid_args_and_panic_safety() {
     });
     assert_eq!(rc, -99);
     assert!(!err_ptr.is_null());
+    // SAFETY: The panic handler transferred a NUL-terminated CString to us.
+    // It remains live and unchanged until after the copy.
     let err_msg = unsafe { CStr::from_ptr(err_ptr) }
         .to_str()
         .unwrap()
@@ -1210,6 +1214,8 @@ fn test_ffi_invalid_args_and_panic_safety() {
     // Help string formatting
     let help_ptr = megascope_format_help();
     assert!(!help_ptr.is_null());
+    // SAFETY: A non-null help result owns a NUL-terminated CString, which
+    // we read without mutation and free only after copying the text.
     let help_str = unsafe { CStr::from_ptr(help_ptr) }
         .to_str()
         .unwrap()

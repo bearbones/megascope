@@ -719,7 +719,9 @@ pub fn load_snapshot_info(path: &Path) -> Result<(HeaderSummary, SnapshotMeta), 
             path.display()
         ));
     }
-    // SAFETY: Read-only memory map over an immutable snapshot file.
+    // SAFETY: save_snapshot replaces the path by rename, leaving this open
+    // file intact. We also rely on external writers never modifying or
+    // truncating it in place while mapped. The read-only handle cannot enforce this.
     let mmap = unsafe { Mmap::map(&file) }
         .map_err(|e| format!("Failed to mmap snapshot '{}': {e}", path.display()))?;
     let (summary, entries) = parse_header_and_sections(&mmap)?;
@@ -758,7 +760,8 @@ pub fn load_snapshot_sections(
             path.display()
         ));
     }
-    // SAFETY: Read-only memory map over a snapshot file.
+    // SAFETY: As in load_snapshot_info, our writer replaces files by rename.
+    // External writers must also leave the mapped file unchanged until decode ends.
     let mmap = unsafe { Mmap::map(&file) }
         .map_err(|e| format!("Failed to mmap snapshot '{}': {e}", path.display()))?;
     deserialize_snapshot_sections(&mmap, sections)
