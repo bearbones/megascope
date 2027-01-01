@@ -392,6 +392,28 @@ fn test_c_abi_bake_merge_and_query() {
     let diff = compute_semantic_diff(&loaded1, &loaded_merged, true, 5);
     assert_eq!(diff.added_entities, vec!["mod_b.helper".to_string()]);
     assert!(diff.impact.is_some());
+
+    // A depth larger than u32::MAX must still visit mod_b.helper's caller.
+    let args = json!({"before": snap1, "after": merged, "impact": true, "max_depth": 1u64 << 32});
+    let args_c = CString::new(args.to_string()).unwrap();
+    let mut diff_ptr = std::ptr::null_mut();
+    let rc = megascope_run_verb_json(
+        c"diff".as_ptr(),
+        args_c.as_ptr(),
+        std::ptr::null(),
+        std::ptr::null(),
+        &mut diff_ptr,
+        &mut err_ptr,
+    );
+    assert_eq!(rc, 0);
+    assert!(!diff_ptr.is_null());
+    // SAFETY: The successful verb returned a NUL-terminated CString. Decode
+    // it into an owned Value while the allocation is live and unchanged.
+    let bytes = unsafe { CStr::from_ptr(diff_ptr) }.to_bytes();
+    let response: Value = serde_json::from_slice(bytes).unwrap();
+    megascope_string_free(diff_ptr);
+    assert_eq!(response["impact"], json!(diff.impact));
+
     let _ = save_snapshot(&snap1, &loaded1);
     let _ = merge_snapshots(&[snap1, snap2], None, &[]).unwrap();
 }
